@@ -1,0 +1,18 @@
+# Docker 构建上下文忽略文件
+# 避免把本地编译产物、README 等无关文件打进构建上下文
+
+# 本地编译产物
+speedtest-backend
+*.exe
+*.test
+*.out
+
+# 文档与杂项
+README.md
+
+# Git
+.git
+.gitignore
+
+# 系统文件
+.DS_Store
