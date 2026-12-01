@@ -1,15 +1,12 @@
-// Package config 定义测速配置模型，并基于 JSON 文件实现简单的文件数据库。
-// 所有配置以数组形式存储于一个 JSON 文件中，便于导出与迁移。
-// 该数据库仅供单用户使用，不考虑并发访问。
+// Package config 定义测速配置模型，并基于 SQLite 实现数据存储。
+// 所有数据（配置、延迟结果、测速结果）统一存放于一个 SQLite 数据库文件中，
+// 对用户透明，便于导出/导入（迁移）——迁移时只需复制这一个 .db 文件。
 package config
 
 import (
+	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
-	"sync"
 	"time"
 )
 
@@ -44,7 +41,7 @@ type Config struct {
 	PrintNum int    `json:"printNum"` // -p 显示结果数量（默认 10，0 表示不显示）
 	IPFile   string `json:"ipFile"`   // -f IP 段数据文件（默认 ip.txt）
 	IPText   string `json:"ipText"`   // -ip 直接指定 IP 段数据
-	Output   string `json:"output"`   // -o 输出结果文件（默认 result.csv）
+	Output   string `json:"output"`   // -o 输出结果文件（已废弃：结果现直接写入 SQLite，不再输出 CSV）
 
 	// ---- 开关 ----
 	Disable bool `json:"disable"` // -dd 禁用下载测速
@@ -71,13 +68,14 @@ func Default() *Config {
 		TCPPort:           443,
 		URL:               "https://cf.xiu2.xyz/url",
 		HttpingStatusCode: 0,
+		HttpingCFColo:     "HKG,SIN,TPE,KHH,NRT,KIX,ICN",
 		MaxDelay:          9999,
 		MinDelay:          0,
 		MaxLossRate:       1.0,
 		MinSpeed:          0.0,
 		PrintNum:          10,
 		IPFile:            "ip.txt",
-		Output:            "result.csv",
+		Output:            "",
 	}
 }
 
@@ -86,125 +84,108 @@ func newID() string {
 	return fmt.Sprintf("cfg_%d", time.Now().UnixNano())
 }
 
-// Store 是基于 JSON 文件的配置数据库。
+// Store 是基于 SQLite 的配置存储。
 type Store struct {
-	mu   sync.RWMutex
-	path string
+	db *sql.DB
 }
 
-// NewStore 创建配置存储，dataFile 为 JSON 文件路径。
-func NewStore(dataFile string) *Store {
-	return &Store{path: dataFile}
+// NewStore 创建配置存储，db 为已初始化的 SQLite 连接。
+func NewStore(db *sql.DB) *Store {
+	return &Store{db: db}
 }
 
-// Path 返回数据库文件路径。
-func (s *Store) Path() string {
-	return s.path
+// DB 返回底层数据库连接（供导入/导出等操作使用）。
+func (s *Store) DB() *sql.DB {
+	return s.db
 }
 
-// Load 从磁盘读取配置列表；文件不存在时返回空列表。
+// Load 读取全部配置，按创建时间升序排列。
 func (s *Store) Load() ([]Config, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	data, err := os.ReadFile(s.path)
+	rows, err := s.db.Query(`SELECT data FROM configs ORDER BY created_at, rowid`)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return []Config{}, nil
+		return nil, fmt.Errorf("读取配置失败: %w", err)
+	}
+	defer rows.Close()
+
+	list := make([]Config, 0)
+	for rows.Next() {
+		var data string
+		if err := rows.Scan(&data); err != nil {
+			return nil, err
 		}
-		return nil, fmt.Errorf("读取配置文件失败: %w", err)
+		var cfg Config
+		if err := json.Unmarshal([]byte(data), &cfg); err != nil {
+			return nil, fmt.Errorf("解析配置失败: %w", err)
+		}
+		list = append(list, cfg)
 	}
-	if len(data) == 0 {
-		return []Config{}, nil
-	}
-	var list []Config
-	if err := json.Unmarshal(data, &list); err != nil {
-		return nil, fmt.Errorf("解析配置文件失败: %w", err)
-	}
-	return list, nil
+	return list, rows.Err()
 }
 
-// Save 将配置列表写入磁盘（原子写入：先写临时文件再重命名）。
+// Save 全量保存配置列表（清空后写入）。
 func (s *Store) Save(list []Config) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	data, err := json.MarshalIndent(list, "", "  ")
+	tx, err := s.db.Begin()
 	if err != nil {
-		return fmt.Errorf("序列化配置失败: %w", err)
+		return err
 	}
-	// 确保父目录存在
-	if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
-		return fmt.Errorf("创建配置目录失败: %w", err)
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.Exec(`DELETE FROM configs`); err != nil {
+		return fmt.Errorf("清空配置失败: %w", err)
 	}
-	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return fmt.Errorf("写入配置文件失败: %w", err)
+	for i := range list {
+		cfg := list[i]
+		data, err := json.Marshal(cfg)
+		if err != nil {
+			return fmt.Errorf("序列化配置失败: %w", err)
+		}
+		if _, err := tx.Exec(
+			`INSERT INTO configs (id, data, created_at) VALUES (?, ?, ?)`,
+			cfg.ID, string(data), cfg.CreatedAt.UTC().Format(time.RFC3339Nano),
+		); err != nil {
+			return fmt.Errorf("写入配置失败: %w", err)
+		}
 	}
-	if err := os.Rename(tmp, s.path); err != nil {
-		return fmt.Errorf("替换配置文件失败: %w", err)
-	}
-	return nil
+	return tx.Commit()
 }
 
 // Get 按 ID 查找配置。
 func (s *Store) Get(id string) (*Config, error) {
-	list, err := s.Load()
+	var data string
+	err := s.db.QueryRow(`SELECT data FROM configs WHERE id = ?`, id).Scan(&data)
 	if err != nil {
+		if err == sql.ErrNoRows {
+			return nil, fmt.Errorf("配置不存在: %s", id)
+		}
 		return nil, err
 	}
-	for i := range list {
-		if list[i].ID == id {
-			return &list[i], nil
-		}
+	var cfg Config
+	if err := json.Unmarshal([]byte(data), &cfg); err != nil {
+		return nil, fmt.Errorf("解析配置失败: %w", err)
 	}
-	return nil, fmt.Errorf("配置不存在: %s", id)
+	return &cfg, nil
 }
 
 // Upsert 新增或更新配置。cfg.ID 为空时视为新增。
 func (s *Store) Upsert(cfg *Config) error {
-	list, err := s.Load()
-	if err != nil {
-		return err
-	}
 	now := time.Now()
 	if cfg.ID == "" {
 		cfg.ID = newID()
 		cfg.CreatedAt = now
 		cfg.UpdatedAt = now
-		list = append(list, *cfg)
-		return s.Save(list)
-	}
-	// 更新已有配置
-	found := false
-	for i := range list {
-		if list[i].ID == cfg.ID {
-			cfg.CreatedAt = list[i].CreatedAt
-			cfg.UpdatedAt = now
-			list[i] = *cfg
-			found = true
-			break
+	} else {
+		// 更新时保留原创建时间
+		if old, err := s.Get(cfg.ID); err == nil {
+			cfg.CreatedAt = old.CreatedAt
+		} else {
+			cfg.CreatedAt = now
 		}
-	}
-	if !found {
-		cfg.CreatedAt = now
 		cfg.UpdatedAt = now
-		list = append(list, *cfg)
 	}
-	return s.Save(list)
+	return insertJSON(s.db, "configs", cfg.ID, cfg, cfg.CreatedAt)
 }
 
 // Delete 按 ID 删除配置。
 func (s *Store) Delete(id string) error {
-	list, err := s.Load()
-	if err != nil {
-		return err
-	}
-	for i := range list {
-		if list[i].ID == id {
-			list = append(list[:i], list[i+1:]...)
-			return s.Save(list)
-		}
-	}
-	return fmt.Errorf("配置不存在: %s", id)
+	return deleteJSON(s.db, "configs", id)
 }

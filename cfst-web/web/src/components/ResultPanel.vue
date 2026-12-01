@@ -25,7 +25,7 @@
     <!-- 结果表格 -->
     <template v-if="result && result.items && result.items.length">
       <div class="result-meta muted" style="margin-bottom: 12px">
-        耗时 {{ result.duration }}，共 {{ result.items.length }} 条结果
+        {{ isPing ? '延迟测速完成' : '测速完成' }}，耗时 {{ result.duration }}，共 {{ result.items.length }} 条结果
         <span v-if="result.output"> · 输出文件：{{ result.output }}</span>
       </div>
       <el-table :data="result.items" border stripe size="small" max-height="400">
@@ -37,7 +37,7 @@
             {{ (row.lossRate * 100).toFixed(2) }}%
           </template>
         </el-table-column>
-        <el-table-column label="下载速度 (MB/s)" width="150" sortable prop="downloadSpeed">
+        <el-table-column v-if="!isPing" label="下载速度 (MB/s)" width="150" sortable prop="downloadSpeed">
           <template #default="{ row }">
             <span :style="{ color: speedColor(row.downloadSpeed) }">
               {{ row.downloadSpeed.toFixed(2) }}
@@ -52,17 +52,22 @@
 
     <!-- 空状态 -->
     <div v-else-if="!loading" class="result-empty">
-      {{ result && result.error ? '测速失败，详见上方错误信息' : '暂无测速结果，请点击「测速」按钮开始' }}
+      {{ result && result.error ? '测速失败，详见上方错误信息' : '暂无测速结果，请点击「一键测速」「单测延迟」或「真实测速」开始' }}
     </div>
   </div>
 </template>
 
 <script setup>
-defineProps({
+import { computed } from 'vue'
+
+const props = defineProps({
   progress: Object,
   result: Object,
   loading: Boolean,
 })
+
+// 是否为「单测延迟」结果（无下载速度）
+const isPing = computed(() => props.result && props.result.mode === 'ping')
 
 // 下载速度越高越红（符合国内习惯：数值大=好）
 function speedColor(speed) {

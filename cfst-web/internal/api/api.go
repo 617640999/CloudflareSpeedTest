@@ -5,7 +5,11 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -19,9 +23,11 @@ import (
 
 // Server 封装 HTTP 服务依赖。
 type Server struct {
-	store     *config.Store
-	runner    *runner.Runner
-	scheduler *scheduler.Scheduler
+	store      *config.Store
+	pingStore  *config.PingResultStore
+	speedStore *config.SpeedResultStore
+	runner     *runner.Runner
+	scheduler  *scheduler.Scheduler
 
 	// hub 用于广播进度信息给所有 WebSocket 客户端
 	hub *wsHub
@@ -30,11 +36,19 @@ type Server struct {
 // wsHub 维护所有 WebSocket 连接并广播消息。
 type wsHub struct {
 	mu      sync.RWMutex
+	writeMu sync.Mutex // gorilla/websocket 连接不支持并发写，所有写操作必须串行化
 	clients map[*websocket.Conn]bool
 }
 
 func newWSHub() *wsHub {
 	return &wsHub{clients: make(map[*websocket.Conn]bool)}
+}
+
+// write 以互斥方式向单个连接写一条消息，避免并发写导致 panic。
+func (h *wsHub) write(conn *websocket.Conn, messageType int, data []byte) {
+	h.writeMu.Lock()
+	defer h.writeMu.Unlock()
+	_ = conn.WriteMessage(messageType, data)
 }
 
 // broadcast 向所有客户端广播一条 JSON 消息。
@@ -46,23 +60,33 @@ func (h *wsHub) broadcast(v interface{}) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	for conn := range h.clients {
-		_ = conn.WriteMessage(websocket.TextMessage, data)
+		h.write(conn, websocket.TextMessage, data)
 	}
 }
 
 // NewServer 创建 HTTP 服务实例。
-func NewServer(store *config.Store, r *runner.Runner, sch *scheduler.Scheduler) *Server {
+func NewServer(store *config.Store, pingStore *config.PingResultStore, speedStore *config.SpeedResultStore, r *runner.Runner, sch *scheduler.Scheduler) *Server {
 	s := &Server{
-		store:     store,
-		runner:    r,
-		scheduler: sch,
-		hub:       newWSHub(),
+		store:      store,
+		pingStore:  pingStore,
+		speedStore: speedStore,
+		runner:     r,
+		scheduler:  sch,
+		hub:        newWSHub(),
 	}
 	// 将 runner 的进度与任务完成事件接入 hub
 	r.SetOnJobDone(func(result *runner.Result) {
 		s.hub.broadcast(map[string]interface{}{
 			"type":   "job_done",
 			"result": result,
+		})
+	})
+	// 将 cfst-core 的命令行输出实时广播到前端
+	r.SetOnLog(func(configID, line string) {
+		s.hub.broadcast(map[string]interface{}{
+			"type":     "log",
+			"configId": configID,
+			"line":     line,
 		})
 	})
 	return s
@@ -83,13 +107,21 @@ func (s *Server) SetupRouter(staticFS http.FileSystem) *gin.Engine {
 		api.PUT("/configs/:id", s.updateConfig)
 		api.DELETE("/configs/:id", s.deleteConfig)
 
-		// 配置导入导出
-		api.GET("/export", s.exportConfigs)
-		api.POST("/import", s.importConfigs)
+		// 数据库一键导出/导入（迁移）
+		api.GET("/export", s.exportDB)
+		api.POST("/import", s.importDB)
 
 		// 测速执行
 		api.POST("/run", s.runSpeedTest)
 		api.GET("/status", s.getStatus)
+
+		// 延迟测速结果（供「真实测速」复用）
+		api.GET("/ping-results", s.listPingResults)
+		api.DELETE("/ping-results/:id", s.deletePingResult)
+
+		// 测速结果（替代 CSV 文件）
+		api.GET("/speed-results", s.listSpeedResults)
+		api.DELETE("/speed-results/:id", s.deleteSpeedResult)
 
 		// 定时任务
 		api.POST("/scheduler/reload", s.reloadScheduler)
@@ -97,6 +129,9 @@ func (s *Server) SetupRouter(staticFS http.FileSystem) *gin.Engine {
 		// WebSocket 实时进度
 		api.GET("/ws", s.wsHandler)
 	}
+
+	// 兼容前端直接连接 /ws（前端 connectWS 使用该路径）
+	router.GET("/ws", s.wsHandler)
 
 	// 健康检查
 	router.GET("/healthz", func(c *gin.Context) {
@@ -191,63 +226,103 @@ func (s *Server) deleteConfig(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"message": "已删除"})
 }
 
-// ---- 配置导入导出 ----
+// ---- 数据库导出/导入（一键迁移） ----
 
-// exportConfigs 将当前所有配置以 JSON 文件形式下载。
-func (s *Server) exportConfigs(c *gin.Context) {
-	list, err := s.store.Load()
+// exportDB 将当前 SQLite 数据库打包为一个 .db 文件下载。
+// 通过 VACUUM INTO 生成一致的备份文件，保证迁移时数据完整。
+func (s *Server) exportDB(c *gin.Context) {
+	tmpPath := filepath.Join(os.TempDir(), fmt.Sprintf("cfst-backup-%d.db", time.Now().UnixNano()))
+	defer os.Remove(tmpPath)
+
+	stmt := fmt.Sprintf("VACUUM INTO '%s'", strings.ReplaceAll(tmpPath, "'", "''"))
+	if _, err := s.store.DB().Exec(stmt); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "导出数据库失败: " + err.Error()})
+		return
+	}
+	c.FileAttachment(tmpPath, "cfst-backup.db")
+}
+
+// importDB 上传一个 .db 备份文件，将其中的数据导入当前数据库。
+// 默认合并导入；若请求携带 ?replace=1 则先清空对应表再导入。
+func (s *Server) importDB(c *gin.Context) {
+	file, err := c.FormFile("file")
 	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请上传数据库文件（file 字段）"})
+		return
+	}
+	tmpPath := filepath.Join(os.TempDir(), fmt.Sprintf("cfst-import-%d.db", time.Now().UnixNano()))
+	defer os.Remove(tmpPath)
+	if err := c.SaveUploadedFile(file, tmpPath); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "保存上传文件失败: " + err.Error()})
+		return
+	}
+
+	replace := c.Query("replace") == "1"
+	if err := s.importDBFromFile(tmpPath, replace); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	c.Header("Content-Disposition", "attachment; filename=cfst-configs.json")
-	c.Header("Content-Type", "application/json")
-	c.JSON(http.StatusOK, list)
+	_ = s.scheduler.Reload()
+	c.JSON(http.StatusOK, gin.H{"message": "已导入"})
 }
 
-// importConfigs 导入 JSON 配置（数组形式）。默认以「追加」方式合并，
-// 若请求携带 ?replace=1 则先清空再导入。
-func (s *Server) importConfigs(c *gin.Context) {
-	var list []config.Config
-	if err := c.ShouldBindJSON(&list); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "请求体格式错误: " + err.Error()})
-		return
-	}
+// importDBFromFile 通过 ATTACH 把另一个 SQLite 文件中的数据合并进当前数据库。
+func (s *Server) importDBFromFile(path string, replace bool) error {
+	db := s.store.DB()
 
-	if c.Query("replace") == "1" {
-		// 清空后导入
-		for _, cfg := range list {
-			cfg.ID = "" // 重新分配 ID，避免冲突
-			if err := s.store.Upsert(&cfg); err != nil {
-				c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-				return
+	attach := fmt.Sprintf("ATTACH DATABASE '%s' AS src", strings.ReplaceAll(path, "'", "''"))
+	if _, err := db.Exec(attach); err != nil {
+		return fmt.Errorf("无法读取数据库文件: %w", err)
+	}
+	defer func() { _, _ = db.Exec("DETACH DATABASE src") }()
+
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	tables := []string{"configs", "ping_results", "speed_results"}
+	for _, t := range tables {
+		// 仅当源文件包含该表时才导入，避免结构不一致报错
+		var exists int
+		if err := tx.QueryRow(
+			"SELECT COUNT(*) FROM src.sqlite_master WHERE type='table' AND name=?", t,
+		).Scan(&exists); err != nil || exists == 0 {
+			continue
+		}
+		if replace {
+			if _, err := tx.Exec("DELETE FROM " + t); err != nil {
+				return err
 			}
 		}
-		_ = s.scheduler.Reload()
-		c.JSON(http.StatusOK, gin.H{"message": "已导入", "count": len(list)})
-		return
-	}
-
-	// 追加导入
-	for _, cfg := range list {
-		cfg.ID = ""
-		if err := s.store.Upsert(&cfg); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-			return
+		if _, err := tx.Exec(
+			"INSERT OR REPLACE INTO " + t + " (id, data, created_at) SELECT id, data, created_at FROM src." + t,
+		); err != nil {
+			return fmt.Errorf("导入 %s 失败: %w", t, err)
 		}
 	}
-	_ = s.scheduler.Reload()
-	c.JSON(http.StatusOK, gin.H{"message": "已导入", "count": len(list)})
+	return tx.Commit()
 }
 
 // ---- 测速执行 ----
 
-// runSpeedTest 请求体可选携带 configId；不携带则使用默认配置。
+// runSpeedTest 提交测速任务。请求体字段：
+//   - configId：配置 ID（可选，缺省用默认配置）
+//   - mode：测速模式 full（一键）/ ping（单测延迟）/ speed（真实测速），缺省 full
+//   - pingResultId：speed 模式使用的延迟结果 ID，缺省用最新一条
 func (s *Server) runSpeedTest(c *gin.Context) {
 	var req struct {
-		ConfigID string `json:"configId"`
+		ConfigID     string `json:"configId"`
+		Mode         string `json:"mode"`
+		PingResultID string `json:"pingResultId"`
 	}
 	_ = c.ShouldBindJSON(&req)
+
+	mode := runner.RunMode(req.Mode)
+	if mode != runner.ModePing && mode != runner.ModeSpeed {
+		mode = runner.ModeFull
+	}
 
 	var cfg *config.Config
 	if req.ConfigID != "" {
@@ -262,7 +337,7 @@ func (s *Server) runSpeedTest(c *gin.Context) {
 	}
 
 	// 提交任务（进度通过 WebSocket 广播）
-	done := s.runner.Run(context.Background(), cfg, func(p runner.Progress) {
+	done := s.runner.RunStage(context.Background(), cfg, mode, req.PingResultID, func(p runner.Progress) {
 		s.hub.broadcast(map[string]interface{}{
 			"type":     "progress",
 			"configId": cfg.ID,
@@ -295,6 +370,56 @@ func (s *Server) getStatus(c *gin.Context) {
 	})
 }
 
+// ---- 延迟测速结果 ----
+
+// listPingResults 返回保存的延迟测速结果列表（按时间倒序，最新的在前）。
+func (s *Server) listPingResults(c *gin.Context) {
+	list, err := s.pingStore.Load()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	// 倒序，最新在前
+	for i, j := 0, len(list)-1; i < j; i, j = i+1, j-1 {
+		list[i], list[j] = list[j], list[i]
+	}
+	c.JSON(http.StatusOK, gin.H{"data": list})
+}
+
+// deletePingResult 删除一条延迟测速结果。
+func (s *Server) deletePingResult(c *gin.Context) {
+	if err := s.pingStore.Delete(c.Param("id")); err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"message": "已删除"})
+}
+
+// ---- 测速结果（替代 CSV 文件） ----
+
+// listSpeedResults 返回保存的测速结果列表（按时间倒序，最新的在前）。
+func (s *Server) listSpeedResults(c *gin.Context) {
+	list, err := s.speedStore.Load()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	// 倒序，最新在前
+	for i, j := 0, len(list)-1; i < j; i, j = i+1, j-1 {
+		list[i], list[j] = list[j], list[i]
+	}
+	c.JSON(http.StatusOK, gin.H{"data": list})
+}
+
+// deleteSpeedResult 删除一条测速结果。
+func (s *Server) deleteSpeedResult(c *gin.Context) {
+	if err := s.speedStore.Delete(c.Param("id")); err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"message": "已删除"})
+}
+
 func (s *Server) reloadScheduler(c *gin.Context) {
 	if err := s.scheduler.Reload(); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -321,11 +446,13 @@ func (s *Server) wsHandler(c *gin.Context) {
 	s.hub.mu.Unlock()
 
 	// 连接建立后，立即推送当前状态
+	s.hub.writeMu.Lock()
 	_ = conn.WriteJSON(map[string]interface{}{
 		"type":    "status",
 		"running": s.runner.IsRunning(),
 		"queueLen": s.runner.QueueLen(),
 	})
+	s.hub.writeMu.Unlock()
 
 	// 读循环：用于检测客户端断开，并支持 ping/pong 保活
 	go func() {
@@ -358,7 +485,10 @@ func (s *Server) wsHandler(c *gin.Context) {
 			if !ok {
 				return
 			}
-			if err := conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+			s.hub.writeMu.Lock()
+			err := conn.WriteMessage(websocket.PingMessage, nil)
+			s.hub.writeMu.Unlock()
+			if err != nil {
 				return
 			}
 		}

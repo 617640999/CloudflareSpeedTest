@@ -14,28 +14,45 @@ export const updateConfig = (id, cfg) => http.put(`/configs/${id}`, cfg).then(r 
 export const deleteConfig = (id) => http.delete(`/configs/${id}`).then(r => r.data)
 
 // ---- 测速执行 ----
-export const runSpeedTest = (configId) => http.post('/run', { configId }).then(r => r.data)
+export const runSpeedTest = (configId, mode = 'full', pingResultId = '') =>
+  http.post('/run', { configId, mode, pingResultId }).then(r => r.data)
 export const getStatus = () => http.get('/status').then(r => r.data)
+
+// ---- 延迟测速结果（IP 列表）----
+export const listPingResults = () => http.get('/ping-results').then(r => r.data.data || [])
+export const deletePingResult = (id) => http.delete(`/ping-results/${id}`).then(r => r.data)
 
 // ---- 定时任务 ----
 export const reloadScheduler = () => http.post('/scheduler/reload').then(r => r.data)
 
-// ---- 配置导入导出 ----
-export const exportConfigs = () => {
-  // 直接触发浏览器下载 JSON 文件
+// ---- 数据库一键导出/导入（迁移） ----
+export const exportDB = () => {
+  // 下载整个 SQLite 数据库文件（配置 + 延迟结果 + 测速结果都在里面）
   return http.get('/export', { responseType: 'blob' }).then(r => {
     const url = window.URL.createObjectURL(new Blob([r.data]))
     const link = document.createElement('a')
     link.href = url
-    link.setAttribute('download', 'cfst-configs.json')
+    link.setAttribute('download', 'cfst-backup.db')
     document.body.appendChild(link)
     link.click()
     document.body.removeChild(link)
     window.URL.revokeObjectURL(url)
   })
 }
-export const importConfigs = (list, replace = false) =>
-  http.post(`/import${replace ? '?replace=1' : ''}`, list).then(r => r.data)
+
+// replace=true 时先清空数据库同名表再导入（覆盖迁移），默认合并导入
+export const importDB = (file, replace = false) => {
+  const form = new FormData()
+  form.append('file', file)
+  return http.post(`/import${replace ? '?replace=1' : ''}`, form, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+    timeout: 120000,
+  }).then(r => r.data)
+}
+
+// ---- 测速结果（替代 CSV 文件） ----
+export const listSpeedResults = () => http.get('/speed-results').then(r => r.data.data || [])
+export const deleteSpeedResult = (id) => http.delete(`/speed-results/${id}`).then(r => r.data)
 
 // ---- WebSocket ----
 export function connectWS(onMessage) {

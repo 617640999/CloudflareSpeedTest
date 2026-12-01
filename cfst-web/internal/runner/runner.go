@@ -5,14 +5,18 @@
 package runner
 
 import (
+	"bufio"
 	"context"
 	"fmt"
 	"log"
 	"net"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/fatih/color"
 
 	"cfst-core/task"
 	"cfst-core/utils"
@@ -31,10 +35,11 @@ type ResultItem struct {
 	Colo          string  `json:"colo"`          // 地区码
 }
 
-// Result 一次完整测速的结果。
+// Result 一次测速的结果。
 type Result struct {
 	ConfigID   string       `json:"configId"`
 	ConfigName string       `json:"configName"`
+	Mode       string       `json:"mode"` // 测速模式：full / ping / speed
 	StartTime  time.Time    `json:"startTime"`
 	EndTime    time.Time    `json:"endTime"`
 	Duration   string       `json:"duration"`
@@ -42,6 +47,15 @@ type Result struct {
 	Output     string       `json:"output"` // 结果 CSV 文件路径
 	Error      string       `json:"error"`  // 错误信息（如有）
 }
+
+// RunMode 测速模式。
+type RunMode string
+
+const (
+	ModeFull  RunMode = "full"  // 一键测速：延迟 + 下载
+	ModePing  RunMode = "ping"  // 单测延迟
+	ModeSpeed RunMode = "speed" // 真实测速：对延迟结果做下载测速
+)
 
 // Progress 测速过程中的进度信息，用于实时反馈。
 type Progress struct {
@@ -53,29 +67,44 @@ type Progress struct {
 // ProgressFunc 进度回调。
 type ProgressFunc func(p Progress)
 
+// LogFunc 日志输出回调，用于把 cfst-core 的命令行输出实时推送到前端。
+type LogFunc func(configID string, line string)
+
 // Runner 测速执行器，内部维护一个串行队列。
 type Runner struct {
-	mu        sync.Mutex
-	running   bool
-	queue     []*queuedJob
-	onJobDone func(*Result)
+	mu         sync.Mutex
+	running    bool
+	queue      []*queuedJob
+	onJobDone  func(*Result)
+	onLog      LogFunc
+	pingStore  *config.PingResultStore
+	speedStore *config.SpeedResultStore
 }
 
 type queuedJob struct {
-	cfg      *config.Config
-	progress ProgressFunc
-	done     chan *Result
+	cfg          *config.Config
+	mode         RunMode
+	pingResultID string
+	progress     ProgressFunc
+	done         chan *Result
 }
 
 // NewRunner 创建执行器。
-func NewRunner() *Runner {
-	return &Runner{queue: make([]*queuedJob, 0)}
+func NewRunner(pingStore *config.PingResultStore, speedStore *config.SpeedResultStore) *Runner {
+	return &Runner{queue: make([]*queuedJob, 0), pingStore: pingStore, speedStore: speedStore}
 }
 
 // SetOnJobDone 设置任务完成回调（供 scheduler 或 API 记录历史）。
 func (r *Runner) SetOnJobDone(fn func(*Result)) {
 	r.mu.Lock()
 	r.onJobDone = fn
+	r.mu.Unlock()
+}
+
+// SetOnLog 设置日志输出回调（供 API 层把 cfst-core 的命令行输出广播到前端）。
+func (r *Runner) SetOnLog(fn LogFunc) {
+	r.mu.Lock()
+	r.onLog = fn
 	r.mu.Unlock()
 }
 
@@ -93,10 +122,18 @@ func (r *Runner) QueueLen() int {
 	return len(r.queue)
 }
 
-// Run 提交一个测速任务，若当前有任务在执行则排队。
+// Run 提交一个完整测速任务（延迟 + 下载），若当前有任务在执行则排队。
 // progress 为可选的进度回调（可为 nil）。返回结果 channel，测速完成后会向其中写入结果。
 func (r *Runner) Run(ctx context.Context, cfg *config.Config, progress ProgressFunc) <-chan *Result {
-	job := &queuedJob{cfg: cfg, progress: progress, done: make(chan *Result, 1)}
+	return r.RunStage(ctx, cfg, ModeFull, "", progress)
+}
+
+// RunStage 提交指定模式的测速任务。
+//   - ModeFull：一键测速（延迟 + 下载）
+//   - ModePing：单测延迟
+//   - ModeSpeed：真实测速（对 pingResultID 指定的延迟结果做下载测速；为空则用最新一条）
+func (r *Runner) RunStage(ctx context.Context, cfg *config.Config, mode RunMode, pingResultID string, progress ProgressFunc) <-chan *Result {
+	job := &queuedJob{cfg: cfg, mode: mode, pingResultID: pingResultID, progress: progress, done: make(chan *Result, 1)}
 	r.mu.Lock()
 	r.queue = append(r.queue, job)
 	if !r.running {
@@ -120,7 +157,7 @@ func (r *Runner) workLoop(ctx context.Context) {
 		r.queue = r.queue[1:]
 		r.mu.Unlock()
 
-		result := r.execute(ctx, job.cfg, job.progress)
+		result := r.execute(ctx, job.cfg, job.mode, job.pingResultID, job.progress)
 		job.done <- result
 
 		r.mu.Lock()
@@ -134,10 +171,11 @@ func (r *Runner) workLoop(ctx context.Context) {
 }
 
 // execute 执行单次测速，捕获 panic 以防全局状态问题导致服务崩溃。
-func (r *Runner) execute(ctx context.Context, cfg *config.Config, progress ProgressFunc) (result *Result) {
+func (r *Runner) execute(ctx context.Context, cfg *config.Config, mode RunMode, pingResultID string, progress ProgressFunc) (result *Result) {
 	result = &Result{
 		ConfigID:   cfg.ID,
 		ConfigName: cfg.Name,
+		Mode:       string(mode),
 		StartTime:  time.Now(),
 	}
 	defer func() {
@@ -148,46 +186,83 @@ func (r *Runner) execute(ctx context.Context, cfg *config.Config, progress Progr
 		}
 	}()
 
-	// 0. 预校验：避免 task 包内部的 log.Fatal 导致整个 Web 服务崩溃
-	if err := precheck(cfg); err != nil {
-		result.Error = err.Error()
-		log.Printf("[runner] 测速预校验失败: %v", err)
-		send(progress, Progress{Stage: "error", Message: result.Error, Percent: 0})
-		return result
+	// 0. 预校验（speed 模式不做延迟测速，跳过 IP 文件等校验）
+	if mode != ModeSpeed {
+		if err := precheck(cfg); err != nil {
+			result.Error = err.Error()
+			log.Printf("[runner] 测速预校验失败: %v", err)
+			send(progress, Progress{Stage: "error", Message: result.Error, Percent: 0})
+			return result
+		}
 	}
 
 	// 1. 将配置写入 task / utils 全局变量
 	applyConfig(cfg)
 
-	// 2. 进度：开始
-	send(progress, Progress{Stage: "pinging", Message: "开始延迟测速", Percent: 0})
+	// 1.1 捕获 cfst-core 的命令行输出（stdout/stderr/颜色输出），实时推送到前端
+	restoreOutput := r.redirectOutput(cfg.ID)
+	defer restoreOutput()
 
-	// 3. 延迟测速 + 过滤
-	task.InitRandSeed()
-	pingData := task.NewPing().Run().FilterDelay().FilterLossRate()
+	// 2. 获取延迟测速数据：ping/full 模式现测，speed 模式从保存结果读取
+	var pingData utils.PingDelaySet
+	if mode == ModeSpeed {
+		loaded, err := r.loadPingData(pingResultID)
+		if err != nil {
+			result.Error = err.Error()
+			send(progress, Progress{Stage: "error", Message: result.Error, Percent: 0})
+			return result
+		}
+		pingData = loaded
+		send(progress, Progress{Stage: "downloading", Message: fmt.Sprintf("已加载延迟结果 %d 个 IP，开始下载测速", len(pingData)), Percent: 5})
+	} else {
+		send(progress, Progress{Stage: "pinging", Message: "开始延迟测速", Percent: 0})
 
-	send(progress, Progress{Stage: "pinging", Message: fmt.Sprintf("延迟测速完成，可用 IP %d 个", len(pingData)), Percent: 50})
+		// 2.1 叠加历史优选 IP（保持 ip.txt 随机测速逻辑，同时让历史优选节点持续参与测试）
+		cleanupPingInput := r.preparePingInput(cfg)
+		defer cleanupPingInput()
 
-	// 3.1 若过滤后没有任何可用 IP，给出明确提示而非静默跳过
-	if len(pingData) == 0 {
-		result.Error = "延迟测速后没有找到满足条件的 IP。请检查过滤条件是否过严（如匹配地区、延迟上限、丢包率上限），或测速地址是否可用。"
-		log.Printf("[runner] 测速完成但无满足条件的 IP，配置: %+v", cfg)
-		send(progress, Progress{Stage: "error", Message: result.Error, Percent: 50})
-		return result
+		// 3. 延迟测速
+		task.InitRandSeed()
+		pingData = task.NewPing().Run()
+		// 先丢弃丢包率超阈值的 IP，再丢弃延迟超范围的 IP，最后按延迟升序排序
+		pingData = filterAndSortPing(pingData)
+
+		send(progress, Progress{Stage: "pinging", Message: fmt.Sprintf("延迟测速完成，可用 IP %d 个", len(pingData)), Percent: 50})
+
+		// 3.1 若过滤后没有任何可用 IP，给出明确提示而非静默跳过
+		if len(pingData) == 0 {
+			result.Error = "延迟测速后没有找到满足条件的 IP。请检查过滤条件是否过严（如匹配地区、延迟上限、丢包率上限），或测速地址是否可用。"
+			log.Printf("[runner] 测速完成但无满足条件的 IP，配置: %+v", cfg)
+			send(progress, Progress{Stage: "error", Message: result.Error, Percent: 50})
+			return result
+		}
+
+		// 3.2 保存延迟结果，供后续「真实测速」使用
+		if err := r.savePingResult(cfg, pingData); err != nil {
+			log.Printf("[runner] 保存延迟结果失败: %v", err)
+		}
+
+		// 3.3 单测延迟：只返回延迟结果，不做下载测速
+		if mode == ModePing {
+			result.Items = collectPingItems(pingData)
+			send(progress, Progress{Stage: "done", Message: fmt.Sprintf("延迟测速完成，共 %d 个 IP", len(pingData)), Percent: 100})
+			return result
+		}
 	}
 
-	// 4. 下载测速
+	// 4. 下载测速（full / speed 模式）
 	send(progress, Progress{Stage: "downloading", Message: "开始下载测速", Percent: 55})
 	speedData := task.TestDownloadSpeed(pingData)
 
 	send(progress, Progress{Stage: "downloading", Message: fmt.Sprintf("下载测速完成，结果 %d 条", len(speedData)), Percent: 90})
 
-	// 5. 输出文件
-	utils.ExportCsv(speedData)
-	result.Output = utils.Output
+	// 5. 收集结果
+	result.Items = collectItems([]utils.CloudflareIPData(speedData))
 
-	// 6. 收集结果
-	result.Items = collectItems(speedData)
+	// 6. 保存测速结果到 SQLite（替代 CSV 文件输出）
+	if err := r.saveSpeedResult(result); err != nil {
+		log.Printf("[runner] 保存测速结果失败: %v", err)
+	}
 
 	send(progress, Progress{Stage: "done", Message: "测速完成", Percent: 100})
 	return result
@@ -216,12 +291,17 @@ func applyConfig(cfg *config.Config) {
 	utils.InputMinDelay = time.Duration(cfg.MinDelay) * time.Millisecond
 	utils.InputMaxLossRate = float32(cfg.MaxLossRate)
 	utils.PrintNum = cfg.PrintNum
-	utils.Output = cfg.Output
+	output := strings.TrimSpace(cfg.Output)
+	if output == "" {
+		// 结果文件留空时，默认为当前时间的 CSV 文件名（yyyyMMddHHmmss.csv）
+		output = time.Now().Format("20060102150405") + ".csv"
+	}
+	utils.Output = output
 	utils.Debug = cfg.Debug
 }
 
-// collectItems 把 utils.DownloadSpeedSet 转换为可 JSON 序列化的结果。
-func collectItems(set utils.DownloadSpeedSet) []ResultItem {
+// collectItems 把测速数据转换为可 JSON 序列化的结果（含下载速度）。
+func collectItems(set []utils.CloudflareIPData) []ResultItem {
 	items := make([]ResultItem, 0, len(set))
 	for _, v := range set {
 		lossRate := 0.0
@@ -249,6 +329,206 @@ func collectItems(set utils.DownloadSpeedSet) []ResultItem {
 	return items
 }
 
+// collectPingItems 把延迟测速结果转换为可 JSON 序列化的结果（无下载速度）。
+func collectPingItems(set utils.PingDelaySet) []ResultItem {
+	return collectItems([]utils.CloudflareIPData(set))
+}
+
+// filterAndSortPing 处理延迟测速结果，顺序为：
+//  1. 先丢弃丢包率超过阈值的 IP（丢包率 = (已发送-已接收)/已发送）；
+//  2. 再丢弃平均延迟超出 [下限, 上限] 范围的 IP；
+//  3. 最后按平均延迟升序排序。
+func filterAndSortPing(set utils.PingDelaySet) utils.PingDelaySet {
+	maxLoss := utils.InputMaxLossRate
+	minDelay := utils.InputMinDelay
+	maxDelay := utils.InputMaxDelay
+
+	filtered := make(utils.PingDelaySet, 0, len(set))
+	for _, v := range set {
+		// 丢包率超过阈值 -> 直接丢弃
+		if v.Sended > 0 {
+			loss := float32(v.Sended-v.Received) / float32(v.Sended)
+			if loss > maxLoss {
+				continue
+			}
+		}
+		// 平均延迟超出范围 -> 丢弃
+		if v.Delay < minDelay || v.Delay > maxDelay {
+			continue
+		}
+		filtered = append(filtered, v)
+	}
+
+	sort.SliceStable(filtered, func(i, j int) bool {
+		return filtered[i].Delay < filtered[j].Delay
+	})
+	return filtered
+}
+
+// savePingResult 把延迟测速结果保存为 PingResult，供后续「真实测速」使用。
+func (r *Runner) savePingResult(cfg *config.Config, pingData utils.PingDelaySet) error {
+	if r.pingStore == nil {
+		return fmt.Errorf("延迟结果存储未初始化")
+	}
+	items := make([]config.PingResultItem, 0, len(pingData))
+	for _, v := range pingData {
+		lossRate := 0.0
+		if v.Sended > 0 {
+			lossRate = float64(v.Sended-v.Received) / float64(v.Sended)
+		}
+		ip := ""
+		if v.IP != nil {
+			ip = v.IP.String()
+		}
+		items = append(items, config.PingResultItem{
+			IP:       ip,
+			DelayMs:  round2(v.Delay.Seconds() * 1000),
+			LossRate: round2(lossRate),
+			Sended:   v.Sended,
+			Received: v.Received,
+			Colo:     v.Colo,
+		})
+	}
+	_, err := r.pingStore.Add(&config.PingResult{
+		Name:       fmt.Sprintf("%s · %s", cfg.Name, time.Now().Format("01-02 15:04:05")),
+		ConfigID:   cfg.ID,
+		ConfigName: cfg.Name,
+		Items:      items,
+	})
+	return err
+}
+
+// saveSpeedResult 把完整测速结果（延迟 + 下载）保存到 SQLite，替代 CSV 文件输出。
+func (r *Runner) saveSpeedResult(result *Result) error {
+	if r.speedStore == nil {
+		return fmt.Errorf("测速结果存储未初始化")
+	}
+	items := make([]config.SpeedResultItem, 0, len(result.Items))
+	for _, v := range result.Items {
+		items = append(items, config.SpeedResultItem{
+			IP:            v.IP,
+			Sended:        v.Sended,
+			Received:      v.Received,
+			LossRate:      v.LossRate,
+			DelayMs:       v.DelayMs,
+			DownloadSpeed: v.DownloadSpeed,
+			Colo:          v.Colo,
+		})
+	}
+	_, err := r.speedStore.Add(&config.SpeedResult{
+		ConfigID:   result.ConfigID,
+		ConfigName: result.ConfigName,
+		Mode:       result.Mode,
+		StartTime:  result.StartTime,
+		EndTime:    result.EndTime,
+		Duration:   result.Duration,
+		Items:      items,
+		Error:      result.Error,
+	})
+	return err
+}
+
+// loadPingData 从保存的延迟结果中读取 IP 列表，构造 PingDelaySet 供下载测速使用。
+// pingResultID 为空时使用最新一条延迟结果。
+func (r *Runner) loadPingData(pingResultID string) (utils.PingDelaySet, error) {
+	if r.pingStore == nil {
+		return nil, fmt.Errorf("延迟结果存储未初始化")
+	}
+	var pr *config.PingResult
+	var err error
+	if pingResultID != "" {
+		pr, err = r.pingStore.Get(pingResultID)
+	} else {
+		pr, err = r.pingStore.Latest()
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(pr.Items) == 0 {
+		return nil, fmt.Errorf("延迟结果为空，请先执行「单测延迟」或「一键测速」")
+	}
+	set := make(utils.PingDelaySet, 0, len(pr.Items))
+	for _, item := range pr.Items {
+		ip := net.ParseIP(item.IP)
+		if ip == nil {
+			continue
+		}
+		set = append(set, utils.CloudflareIPData{
+			PingData: &utils.PingData{
+				IP:       &net.IPAddr{IP: ip},
+				Sended:   item.Sended,
+				Received: item.Received,
+				Delay:    time.Duration(item.DelayMs) * time.Millisecond,
+				Colo:     item.Colo,
+			},
+		})
+	}
+	if len(set) == 0 {
+		return nil, fmt.Errorf("延迟结果中没有有效的 IP")
+	}
+	// 按延迟排序，确保真实测速取的是延迟最低的前 N 条
+	sort.Sort(set)
+	return set, nil
+}
+
+// preparePingInput 在延迟测速前，把历史优选 IP 叠加到测速输入中。
+// 保持原有「从 ip.txt / 指定 IP 段测速」的逻辑不变，同时把历史延迟结果里的
+// 优选 IP（去重）作为精确 IP 加入本次测速，让它们持续参与延迟测试、不被丢弃。
+// 返回清理函数，用于删除可能创建的临时 IP 文件。
+func (r *Runner) preparePingInput(cfg *config.Config) func() {
+	if r.pingStore == nil {
+		return func() {}
+	}
+	histIPs := r.pingStore.AllIPs()
+	if len(histIPs) == 0 {
+		return func() {}
+	}
+
+	// 指定 IP 段模式：直接把历史 IP 追加到 IPText
+	if strings.TrimSpace(cfg.IPText) != "" {
+		task.IPText = strings.TrimRight(cfg.IPText, ",") + "," + strings.Join(histIPs, ",")
+		return func() {}
+	}
+
+	// 文件模式：读原 IP 文件，追加历史 IP（/32 或 /128），写临时文件
+	file := cfg.IPFile
+	if file == "" {
+		file = "ip.txt"
+	}
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return func() {}
+	}
+
+	var sb strings.Builder
+	sb.Write(data)
+	if len(data) > 0 && data[len(data)-1] != '\n' {
+		sb.WriteByte('\n')
+	}
+	for _, ip := range histIPs {
+		if strings.Contains(ip, ":") {
+			sb.WriteString(ip + "/128\n")
+		} else {
+			sb.WriteString(ip + "/32\n")
+		}
+	}
+
+	tmp, err := os.CreateTemp("", "cfst-ip-*.txt")
+	if err != nil {
+		return func() {}
+	}
+	if _, err := tmp.WriteString(sb.String()); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmp.Name())
+		return func() {}
+	}
+	_ = tmp.Close()
+	task.IPFile = tmp.Name()
+	return func() {
+		_ = os.Remove(tmp.Name())
+	}
+}
+
 func round2(f float64) float64 {
 	return float64(int(f*100+0.5)) / 100
 }
@@ -257,6 +537,77 @@ func send(progress ProgressFunc, p Progress) {
 	if progress != nil {
 		progress(p)
 	}
+}
+
+// emitLog 将捕获到的命令行输出行通过 onLog 回调推送出去。
+func (r *Runner) emitLog(configID, line string) {
+	r.mu.Lock()
+	fn := r.onLog
+	r.mu.Unlock()
+	if fn != nil {
+		fn(configID, line)
+	}
+}
+
+// redirectOutput 将 os.Stdout / os.Stderr / color.Output 重定向到管道，
+// 实时捕获 cfst-core 在执行过程中打印的命令行输出（延迟/下载测速提示、
+// 进度条、结果表格、调试信息等），逐行通过 onLog 回调推送到前端。
+// 返回一个恢复函数，调用后恢复标准输出与颜色输出。
+//
+// 注意：runner 采用串行队列，同一时刻仅有一个任务在执行，因此这里
+// 重定向全局标准输出是安全的。cfst-core 使用 fatih/color 打印彩色信息，
+// 其输出目标是 color.Output 而非 os.Stdout，因此需要一并重定向。
+func (r *Runner) redirectOutput(configID string) func() {
+	oldStdout := os.Stdout
+	oldStderr := os.Stderr
+	oldColorOutput := color.Output
+	oldNoColor := color.NoColor
+
+	rd, wr, err := os.Pipe()
+	if err != nil {
+		return func() {}
+	}
+
+	os.Stdout = wr
+	os.Stderr = wr
+	color.Output = wr
+	color.NoColor = true // 去掉 ANSI 颜色码，便于前端以纯文本展示
+
+	go func() {
+		defer rd.Close()
+		scanner := bufio.NewScanner(rd)
+		scanner.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
+		scanner.Split(splitOutputLines)
+		for scanner.Scan() {
+			line := strings.TrimRight(scanner.Text(), "\r")
+			if line == "" {
+				continue
+			}
+			r.emitLog(configID, line)
+		}
+	}()
+
+	return func() {
+		os.Stdout = oldStdout
+		os.Stderr = oldStderr
+		color.Output = oldColorOutput
+		color.NoColor = oldNoColor
+		_ = wr.Close()
+	}
+}
+
+// splitOutputLines 在换行符处切分数据，同时把回车符也视为分隔符，
+// 以便实时捕获进度条这类使用 \r 覆盖刷新的输出。
+func splitOutputLines(data []byte, atEOF bool) (advance int, token []byte, err error) {
+	for i, b := range data {
+		if b == '\n' || b == '\r' {
+			return i + 1, data[:i], nil
+		}
+	}
+	if atEOF && len(data) > 0 {
+		return len(data), data, nil
+	}
+	return 0, nil, nil
 }
 
 // maxTestAllIPs 是 allip 模式允许的最大 IP 数量。
