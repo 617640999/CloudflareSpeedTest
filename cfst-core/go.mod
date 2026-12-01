@@ -1,4 +1,4 @@
-module github.com/XIU2/CloudflareSpeedTest
+module cfst-core
 
 go 1.18
 

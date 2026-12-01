@@ -12,7 +12,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/XIU2/CloudflareSpeedTest/utils"
+	"cfst-core/utils"
 )
 
 var (

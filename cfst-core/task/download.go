@@ -10,7 +10,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/XIU2/CloudflareSpeedTest/utils"
+	"cfst-core/utils"
 
 	"github.com/VividCortex/ewma"
 )

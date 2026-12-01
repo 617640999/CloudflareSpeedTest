@@ -1,4 +1,30 @@
+# 编译产物
 dist
 Releases
 *.exe
 *.csv
+
+# 前端
+node_modules/
+cfst-web/web/node_modules/
+
+# Go 编译产物
+cfst-core/cfst
+cfst-web/cfst-web
+speedtest-backend/speedtest-backend
+
+# 运行时生成
+config.json
+result.csv
+ip.txt.tmp
+
+# IDE
+.idea/
+.vscode/
+*.log
+
+# 工作记忆（勿提交）
+.workbuddy/
+
+# 本地部署配置（含证书/密钥等敏感信息，勿提交）
+nginx-ssl/

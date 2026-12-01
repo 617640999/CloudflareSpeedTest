@@ -1,0 +1,79 @@
+<template>
+  <div>
+    <!-- 进度条 -->
+    <div v-if="loading || progress" class="progress-stage">
+      <el-icon v-if="loading" class="is-loading"><Loading /></el-icon>
+      <el-progress
+        v-if="progress"
+        :percentage="Math.round(progress.percent)"
+        :status="progress.stage === 'error' ? 'exception' : undefined"
+        style="flex: 1"
+      />
+      <span v-if="progress" class="muted">{{ progress.message }}</span>
+    </div>
+
+    <!-- 错误提示 -->
+    <el-alert
+      v-if="result && result.error"
+      :title="result.error"
+      type="error"
+      :closable="false"
+      show-icon
+      style="margin-bottom: 12px"
+    />
+
+    <!-- 结果表格 -->
+    <template v-if="result && result.items && result.items.length">
+      <div class="result-meta muted" style="margin-bottom: 12px">
+        耗时 {{ result.duration }}，共 {{ result.items.length }} 条结果
+        <span v-if="result.output"> · 输出文件：{{ result.output }}</span>
+      </div>
+      <el-table :data="result.items" border stripe size="small" max-height="400">
+        <el-table-column type="index" label="#" width="50" />
+        <el-table-column prop="ip" label="IP 地址" min-width="140" />
+        <el-table-column prop="delayMs" label="延迟 (ms)" width="100" sortable />
+        <el-table-column label="丢包率" width="90">
+          <template #default="{ row }">
+            {{ (row.lossRate * 100).toFixed(2) }}%
+          </template>
+        </el-table-column>
+        <el-table-column label="下载速度 (MB/s)" width="150" sortable prop="downloadSpeed">
+          <template #default="{ row }">
+            <span :style="{ color: speedColor(row.downloadSpeed) }">
+              {{ row.downloadSpeed.toFixed(2) }}
+            </span>
+          </template>
+        </el-table-column>
+        <el-table-column prop="colo" label="地区" width="90" />
+        <el-table-column prop="sended" label="发送" width="80" />
+        <el-table-column prop="received" label="接收" width="80" />
+      </el-table>
+    </template>
+
+    <!-- 空状态 -->
+    <div v-else-if="!loading" class="result-empty">
+      {{ result && result.error ? '测速失败，详见上方错误信息' : '暂无测速结果，请点击「测速」按钮开始' }}
+    </div>
+  </div>
+</template>
+
+<script setup>
+defineProps({
+  progress: Object,
+  result: Object,
+  loading: Boolean,
+})
+
+// 下载速度越高越红（符合国内习惯：数值大=好）
+function speedColor(speed) {
+  if (speed >= 20) return '#f56c6c'
+  if (speed >= 10) return '#e6a23c'
+  return '#67c23a'
+}
+</script>
+
+<style scoped>
+.result-meta {
+  font-size: 13px;
+}
+</style>
