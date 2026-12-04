@@ -19,12 +19,13 @@ type Config struct {
 	UpdatedAt   time.Time `json:"updatedAt"`   // 更新时间
 
 	// ---- 延迟测速参数 ----
-	Routines     int `json:"routines"`     // -n 延迟测速线程（默认 200）
-	PingTimes    int `json:"pingTimes"`    // -t 延迟测速次数（默认 4）
-	TestCount    int `json:"testCount"`    // -dn 下载测速数量（默认 10）
-	DownloadTime int `json:"downloadTime"` // -dt 下载测速时间，秒（默认 10）
-	TCPPort      int `json:"tcpPort"`      // -tp 指定测速端口（默认 443）
-	URL          string `json:"url"`       // -url 测速地址
+	Routines     int    `json:"routines"`     // -n 延迟测速线程（默认 200）
+	RandomIPNum  int    `json:"randomIpNum"`  // -random-ip-num 每个 /24 随机抽取的 IP 数（默认 1，最大 100）
+	PingTimes    int    `json:"pingTimes"`    // -t 延迟测速次数（默认 10）
+	TestCount    int    `json:"testCount"`    // -dn 下载测速数量（默认 10）
+	DownloadTime int    `json:"downloadTime"` // -dt 下载测速时间，秒（默认 10）
+	TCPPort      int    `json:"tcpPort"`      // -tp 指定测速端口（默认 443）
+	URL          string `json:"url"`          // -url 测速地址
 
 	// ---- HTTPing 模式参数 ----
 	Httping           bool   `json:"httping"`           // -httping 切换测速模式
@@ -38,10 +39,11 @@ type Config struct {
 	MinSpeed    float64 `json:"minSpeed"`    // -sl 下载速度下限 MB/s（默认 0）
 
 	// ---- 输出参数 ----
-	PrintNum int    `json:"printNum"` // -p 显示结果数量（默认 10，0 表示不显示）
-	IPFile   string `json:"ipFile"`   // -f IP 段数据文件（默认 ip.txt）
-	IPText   string `json:"ipText"`   // -ip 直接指定 IP 段数据
-	Output   string `json:"output"`   // -o 输出结果文件（已废弃：结果现直接写入 SQLite，不再输出 CSV）
+	PrintNum  int    `json:"printNum"`  // -p 显示结果数量（默认 10，0 表示不显示）
+	ClashTopN int    `json:"clashTopN"` // 测速完成后生成 Clash 配置的节点数量（默认 10）
+	IPFile    string `json:"ipFile"`    // -f IP 段数据文件（默认 ip.txt）
+	IPText    string `json:"ipText"`    // -ip 直接指定 IP 段数据
+	Output    string `json:"output"`    // -o 输出结果文件（已废弃：结果现直接写入 SQLite，不再输出 CSV）
 
 	// ---- 开关 ----
 	Disable bool `json:"disable"` // -dd 禁用下载测速
@@ -62,7 +64,8 @@ func Default() *Config {
 		CreatedAt:         now,
 		UpdatedAt:         now,
 		Routines:          200,
-		PingTimes:         4,
+		RandomIPNum:       1,
+		PingTimes:         10,
 		TestCount:         10,
 		DownloadTime:      10,
 		TCPPort:           443,
@@ -74,6 +77,7 @@ func Default() *Config {
 		MaxLossRate:       1.0,
 		MinSpeed:          0.0,
 		PrintNum:          10,
+		ClashTopN:         10,
 		IPFile:            "ip.txt",
 		Output:            "",
 	}
@@ -117,6 +121,7 @@ func (s *Store) Load() ([]Config, error) {
 		if err := json.Unmarshal([]byte(data), &cfg); err != nil {
 			return nil, fmt.Errorf("解析配置失败: %w", err)
 		}
+		cfg.normalize()
 		list = append(list, cfg)
 	}
 	return list, rows.Err()
@@ -163,7 +168,18 @@ func (s *Store) Get(id string) (*Config, error) {
 	if err := json.Unmarshal([]byte(data), &cfg); err != nil {
 		return nil, fmt.Errorf("解析配置失败: %w", err)
 	}
+	cfg.normalize()
 	return &cfg, nil
+}
+
+// normalize 为旧版本配置补齐新增字段的默认值，避免历史数据因缺字段被校验拒绝。
+func (c *Config) normalize() {
+	if c.RandomIPNum < 1 {
+		c.RandomIPNum = 1
+	}
+	if c.ClashTopN < 1 {
+		c.ClashTopN = 10
+	}
 }
 
 // Upsert 新增或更新配置。cfg.ID 为空时视为新增。

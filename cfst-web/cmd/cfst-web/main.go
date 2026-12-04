@@ -34,10 +34,17 @@ var defaultIPFile []byte
 
 func main() {
 	var (
-		addr   = flag.String("addr", ":8080", "HTTP 服务监听地址")
-		dbFile = flag.String("db", "cfst.db", "SQLite 数据库文件路径（所有数据统一存于此，迁移时复制该文件即可）")
+		addr      = flag.String("addr", ":8080", "HTTP 服务监听地址")
+		dbFile    = flag.String("db", "cfst.db", "SQLite 数据库文件路径（所有数据统一存于此，迁移时复制该文件即可）")
+		maxAllIPs = flag.Int("max-allip-ips", 200000, "allip 模式允许的最大 IP 数量，0 表示不限制（有内存耗尽风险）")
 	)
 	flag.Parse()
+	runner.MaxTestAllIPs = *maxAllIPs
+	if *maxAllIPs == 0 {
+		log.Printf("[info] allip IP 数量上限: 不限制")
+	} else {
+		log.Printf("[info] allip IP 数量上限: %d", *maxAllIPs)
+	}
 
 	// 0. 若工作目录没有 ip.txt，则自动写入内置的默认 Cloudflare IP 段
 	ensureDefaultIPFile()

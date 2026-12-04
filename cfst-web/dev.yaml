@@ -1,0 +1,61 @@
+port: 7890
+socks-port: 7891
+allow-lan: true
+mode: Rule
+log-level: info
+external-controller: :9090
+
+p: &p
+  { name: "CF-VLESS-WS", type: vless, server: 617.us.ci, port: 443, uuid: 1975e9dc-dd3a-4e96-b9c3-84215e113548, tls: true, servername: 617.us.ci, network: ws, ws-opts: { path: /go, headers: { Host: 617.us.ci } }, udp: true, smux: { enable: true, protocol: smux, max-connections: 8, padding: true } }
+
+proxies:
+  - { name: "CF-VLESS-WS", type: vless, server: 617.us.ci, port: 443, uuid: 1975e9dc-dd3a-4e96-b9c3-84215e113548, tls: true, servername: 617.us.ci, network: ws, ws-opts: { path: /go, headers: { Host: 617.us.ci } }, udp: true, smux: { enable: true, protocol: smux, max-connections: 8, padding: true } }
+  - {<<: *p, name: "Cloudflare-1",  server: 104.21.23.227}
+
+proxy-groups:
+  - name: Cloudflare
+    type: url-test
+    url: https://cp.cloudflare.com/generate_204
+    interval: 300
+    tolerance: 100
+    timeout: 5000
+    lazy: true
+    proxies:
+      - Cloudflare-1
+      
+  - name: Cloudflare-load-balance
+    type: load-balance
+    strategy: round-robin
+    url: https://cf.xiu2.xyz/url
+    interval: 300
+    tolerance: 100
+    timeout: 5000
+    lazy: true
+    proxies:
+      - Cloudflare-1
+
+  - name: Cloudflare-Select
+    type: select
+    url: https://cp.cloudflare.com/generate_204
+    interval: 300
+    tolerance: 100
+    timeout: 5000
+    lazy: true
+    proxies:
+      - Cloudflare-1
+
+  - name: proxy
+    type: select
+    proxies:
+      - CF-VLESS-WS
+      - Cloudflare
+      - Cloudflare-load-balance
+      - Cloudflare-Select
+      
+rules:
+  - 'DOMAIN-SUFFIX,cn,DIRECT'
+  - 'DOMAIN-KEYWORD,-cn,DIRECT'
+  - 'GEOIP,CN,DIRECT'
+  - 'MATCH,proxy'
+
+

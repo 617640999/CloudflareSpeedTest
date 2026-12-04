@@ -34,6 +34,9 @@
               <el-button size="small" text @click="refreshConfigs">
                 <el-icon><Refresh /></el-icon> 刷新
               </el-button>
+              <el-button size="small" text @click="exportCSVData('configs')">
+                <el-icon><Download /></el-icon> 导出 CSV
+              </el-button>
             </div>
           </template>
 
@@ -80,6 +83,9 @@
               <el-button size="small" text @click="refreshPingResults">
                 <el-icon><Refresh /></el-icon> 刷新
               </el-button>
+              <el-button size="small" text @click="exportCSVData('ping')">
+                <el-icon><Download /></el-icon> 导出 CSV
+              </el-button>
             </div>
           </template>
           <el-table :data="pingResults" border stripe size="small">
@@ -91,8 +97,25 @@
             <el-table-column label="创建时间" width="150">
               <template #default="{ row }">{{ formatTime(row.createdAt) }}</template>
             </el-table-column>
-            <el-table-column label="操作" width="170" fixed="right">
+            <el-table-column label="操作" width="310" fixed="right">
               <template #default="{ row }">
+                <el-input-number
+                  v-model="row.retestLimit"
+                  :min="1"
+                  :max="1000"
+                  size="small"
+                  controls-position="right"
+                  style="width: 85px; margin-right: 6px"
+                />
+                <el-tooltip content="按丢包率最低、延迟最低排序，取前 N 项重新测延迟并测带宽" placement="top">
+                  <el-button
+                    type="success"
+                    size="small"
+                    :loading="runningId === row.configId"
+                    style="margin-right: 6px"
+                    @click="runRetestFromPingResult(row)"
+                  >优选复测</el-button>
+                </el-tooltip>
                 <el-button type="primary" size="small" @click="runSpeedFromPingResult(row)">真实测速</el-button>
                 <el-button type="danger" size="small" @click="removePingResult(row)">删除</el-button>
               </template>
@@ -111,13 +134,16 @@
               <el-button size="small" text @click="refreshSpeedResults">
                 <el-icon><Refresh /></el-icon> 刷新
               </el-button>
+              <el-button size="small" text @click="exportCSVData('speed')">
+                <el-icon><Download /></el-icon> 导出 CSV
+              </el-button>
             </div>
           </template>
           <el-table :data="speedResults" border stripe size="small" max-height="360">
             <el-table-column prop="configName" label="配置" min-width="140" show-overflow-tooltip />
             <el-table-column label="模式" width="100">
               <template #default="{ row }">
-                {{ row.mode === 'ping' ? '单测延迟' : row.mode === 'speed' ? '真实测速' : '一键测速' }}
+                {{ row.mode === 'ping' ? '单测延迟' : row.mode === 'speed' ? '真实测速' : row.mode === 'retest' ? '优选复测' : '一键测速' }}
               </template>
             </el-table-column>
             <el-table-column label="IP 数量" width="90">
@@ -127,8 +153,14 @@
             <el-table-column label="创建时间" width="150">
               <template #default="{ row }">{{ formatTime(row.createdAt) }}</template>
             </el-table-column>
-            <el-table-column label="操作" width="90" fixed="right">
+            <el-table-column label="操作" width="210" fixed="right">
               <template #default="{ row }">
+                <el-button
+                  type="success"
+                  size="small"
+                  :loading="clashGeneratingId === row.id"
+                  @click="generateClashFromResult(row)"
+                >生成 YAML</el-button>
                 <el-button type="danger" size="small" @click="removeSpeedResult(row)">删除</el-button>
               </template>
             </el-table-column>
@@ -185,7 +217,10 @@ import {
   listConfigs,
   deleteConfig,
   runSpeedTest,
+  runRetest,
+  generateClashFromSpeedResult,
   getStatus,
+  exportCSV,
   exportDB,
   importDB,
   listPingResults,
@@ -211,6 +246,7 @@ const logBox = ref(null)
 let logSeq = 0
 const pingResults = ref([])
 const speedResults = ref([])
+const clashGeneratingId = ref('')
 
 let ws = null
 let importInput = null
@@ -266,7 +302,10 @@ async function runTest(row, mode = 'full') {
 
 async function refreshPingResults() {
   try {
-    pingResults.value = await listPingResults()
+    pingResults.value = (await listPingResults()).map((item) => ({
+      ...item,
+      retestLimit: item.retestLimit || 100,
+    }))
   } catch (e) {
     pingResults.value = []
   }
@@ -288,6 +327,23 @@ async function refreshSpeedResults() {
     speedResults.value = await listSpeedResults()
   } catch (e) {
     speedResults.value = []
+  }
+}
+
+async function generateClashFromResult(row) {
+  clashGeneratingId.value = row.id
+  try {
+    const data = await generateClashFromSpeedResult(row.id)
+    if (data.warning) {
+      ElMessage.warning(data.warning)
+    } else {
+      ElMessage.success(`已生成 ${data.clashCount} 个节点`)
+    }
+    window.open(`/api/clash/download/${encodeURIComponent(data.clashFile)}`, '_blank')
+  } catch (e) {
+    ElMessage.error(e?.response?.data?.error || '生成 YAML 失败')
+  } finally {
+    clashGeneratingId.value = ''
   }
 }
 
@@ -322,6 +378,27 @@ function runSpeedFromPingResult(row) {
     })
 }
 
+// 从某条延迟结果中按「丢包率最低 → 延迟最低」取前 N 项，重新测延迟和带宽
+function runRetestFromPingResult(row) {
+  const cfg = configs.value.find((c) => c.id === row.configId)
+  if (!cfg) {
+    ElMessage.error('该延迟结果关联的配置已被删除，无法执行优选复测')
+    return
+  }
+  const limit = Number(row.retestLimit) || 100
+  runningId.value = cfg.id
+  currentConfig.value = cfg
+  result.value = null
+  progress.value = null
+  logs.value = []
+  runRetest(cfg.id, row.id, limit)
+    .then(() => ElMessage.success(`优选复测任务已提交（前 ${Math.min(limit, row.items.length)} 项）`))
+    .catch(() => {
+      runningId.value = ''
+      ElMessage.error('提交失败')
+    })
+}
+
 function formatTime(t) {
   if (!t) return ''
   const d = new Date(t)
@@ -337,6 +414,15 @@ async function onSaved() {
 async function exportDBData() {
   await exportDB()
   ElMessage.success('数据库已导出（配置 + 延迟结果 + 测速结果）')
+}
+
+async function exportCSVData(type) {
+  try {
+    await exportCSV(type)
+    ElMessage.success('CSV 已下载')
+  } catch (e) {
+    ElMessage.error('CSV 导出失败')
+  }
 }
 
 async function importDBData() {
@@ -376,22 +462,28 @@ function handleWSMessage(msg) {
   switch (msg.type) {
     case 'status':
       status.value = { running: msg.running, queueLen: msg.queueLen }
+      if (msg.running && msg.configId && !runningId.value) {
+        runningId.value = msg.configId
+        currentConfig.value = configs.value.find((c) => c.id === msg.configId) || { id: msg.configId, name: '当前任务' }
+      }
       break
     case 'progress':
-      if (msg.configId === runningId.value) {
+      if (msg.replay || msg.configId === runningId.value) {
         progress.value = msg.progress
       }
       break
     case 'result':
-      if (msg.configId === runningId.value) {
+      if (msg.replay || msg.configId === runningId.value) {
         result.value = msg.result
-        runningId.value = ''
-        ElMessage.success('测速完成')
-        refreshStatus()
-        if (msg.result.mode === 'ping' || msg.result.mode === 'full') {
+        if (!msg.replay) {
+          runningId.value = ''
+          ElMessage.success('测速完成')
+          refreshStatus()
+        }
+        if (['ping', 'full', 'retest'].includes(msg.result.mode)) {
           refreshPingResults()
         }
-        if (msg.result.mode === 'full' || msg.result.mode === 'speed') {
+        if (['full', 'speed', 'retest'].includes(msg.result.mode)) {
           refreshSpeedResults()
         }
       }

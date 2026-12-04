@@ -1,0 +1,87 @@
+port: 7890
+socks-port: 7891
+allow-lan: true
+mode: Rule
+log-level: info
+external-controller: :9090
+p: &p {name: "CF-VLESS-WS", type: vless, server: 617.us.ci, port: 443, uuid: 1975e9dc-dd3a-4e96-b9c3-84215e113548, tls: true, servername: 617.us.ci, network: ws, ws-opts: {path: /go, headers: {Host: 617.us.ci}}, udp: true, smux: {enable: true, protocol: smux, max-connections: 8, padding: true}}
+proxies:
+  - {name: "CF-VLESS-WS", type: vless, server: 617.us.ci, port: 443, uuid: 1975e9dc-dd3a-4e96-b9c3-84215e113548, tls: true, servername: 617.us.ci, network: ws, ws-opts: {path: /go, headers: {Host: 617.us.ci}}, udp: true, smux: {enable: true, protocol: smux, max-connections: 8, padding: true}}
+  - {<<: *p, name: "Cloudflare-1", server: 104.18.94.243}
+  - {<<: *p, name: "Cloudflare-2", server: 104.17.44.65}
+  - {<<: *p, name: "Cloudflare-3", server: 104.16.34.30}
+  - {<<: *p, name: "Cloudflare-4", server: 162.159.195.50}
+  - {<<: *p, name: "Cloudflare-5", server: 104.18.183.47}
+  - {<<: *p, name: "Cloudflare-6", server: 104.18.89.18}
+  - {<<: *p, name: "Cloudflare-7", server: 104.16.204.133}
+  - {<<: *p, name: "Cloudflare-8", server: 104.16.201.146}
+  - {<<: *p, name: "Cloudflare-9", server: 104.17.56.77}
+  - {<<: *p, name: "Cloudflare-10", server: 104.16.76.1}
+proxy-groups:
+  - name: Cloudflare
+    type: url-test
+    url: https://cp.cloudflare.com/generate_204
+    interval: 300
+    tolerance: 100
+    timeout: 5000
+    lazy: true
+    proxies:
+      - Cloudflare-1
+      - Cloudflare-2
+      - Cloudflare-3
+      - Cloudflare-4
+      - Cloudflare-5
+      - Cloudflare-6
+      - Cloudflare-7
+      - Cloudflare-8
+      - Cloudflare-9
+      - Cloudflare-10
+  - name: Cloudflare-load-balance
+    type: load-balance
+    strategy: round-robin
+    url: https://cf.xiu2.xyz/url
+    interval: 300
+    tolerance: 100
+    timeout: 5000
+    lazy: true
+    proxies:
+      - Cloudflare-1
+      - Cloudflare-2
+      - Cloudflare-3
+      - Cloudflare-4
+      - Cloudflare-5
+      - Cloudflare-6
+      - Cloudflare-7
+      - Cloudflare-8
+      - Cloudflare-9
+      - Cloudflare-10
+  - name: Cloudflare-Select
+    type: select
+    url: https://cp.cloudflare.com/generate_204
+    interval: 300
+    tolerance: 100
+    timeout: 5000
+    lazy: true
+    proxies:
+      - Cloudflare-1
+      - Cloudflare-2
+      - Cloudflare-3
+      - Cloudflare-4
+      - Cloudflare-5
+      - Cloudflare-6
+      - Cloudflare-7
+      - Cloudflare-8
+      - Cloudflare-9
+      - Cloudflare-10
+  - name: proxy
+    type: select
+    proxies:
+      - CF-VLESS-WS
+      - Cloudflare
+      - Cloudflare-load-balance
+      - Cloudflare-Select
+rules:
+  - 'DOMAIN-SUFFIX,cn,DIRECT'
+  - 'DOMAIN-KEYWORD,-cn,DIRECT'
+  - 'GEOIP,CN,DIRECT'
+  - 'MATCH,proxy'

@@ -27,8 +27,10 @@ cfst-web/
 
 - **配置管理**：增删改查测速配置，字段与 cfst 命令行参数一一对应（线程数、测速次数、测速地址、过滤条件、IP 段、开关等）。
 - **可视化测速**：一键提交测速任务，通过 WebSocket 实时展示进度与结果（IP、延迟、丢包率、下载速度、地区）。
+- **每段随机 IP 数**：`randomIpNum`（`-random-ip-num`）控制非 allip 模式下每个 `/24` 段随机抽取的 IP 数（段内去重，范围 1~100），用于成倍扩大候选池；allip 与 IPv6 不受影响。
+- **自动生成 Clash 配置**：每次下载测速完成后，读取 `dev.yaml` 模板，按最终结果顺序取前 `clashTopN` 个节点生成 `Cloudflare-1...N`，写入 `dev.yaml` 同目录的 `yyyyMMddHHmmss.yaml`；原模板不会被修改。
 - **定时任务**：每个配置可绑定 cron 表达式（6 段式，含秒），定时自动测速。
-- **配置导出/导入**：`GET /api/export` 下载全部配置为 JSON 文件，`POST /api/import` 导入（支持追加或覆盖）。
+- **导出/导入**：`GET /api/export` 下载整个 SQLite 数据库，`GET /api/export/csv/:type` 下载配置/延迟结果/测速结果的 CSV，`POST /api/import` 导入数据库（支持追加或覆盖）。
 
 ## API 一览
 
@@ -39,8 +41,13 @@ cfst-web/
 | GET | `/api/configs/:id` | 获取单个配置 |
 | PUT | `/api/configs/:id` | 更新配置 |
 | DELETE | `/api/configs/:id` | 删除配置 |
-| GET | `/api/export` | 导出全部配置（JSON 下载） |
-| POST | `/api/import` | 导入配置（`?replace=1` 覆盖） |
+| GET | `/api/export` | 导出整个 SQLite 数据库 |
+| GET | `/api/export/csv/configs` | 导出测速配置 CSV |
+| GET | `/api/export/csv/ping` | 导出延迟测速结果 CSV |
+| GET | `/api/export/csv/speed` | 导出最终测速结果 CSV |
+| GET | `/api/clash/download/:filename` | 下载自动生成的 Clash YAML |
+| POST | `/api/speed-results/:id/clash` | 按指定历史测速结果手动生成 Clash YAML |
+| POST | `/api/import` | 导入数据库（`?replace=1` 覆盖） |
 | POST | `/api/run` | 提交测速任务 |
 | GET | `/api/status` | 当前测速状态 |
 | POST | `/api/scheduler/reload` | 重新加载定时任务 |
@@ -59,12 +66,13 @@ cd ..
 # 2. 编译后端
 go build -o cfst-web ./cmd/cfst-web
 
-# 3. 运行
-./cfst-web -addr :8080 -data config.json
+# 3. 运行（allip 上限默认 20 万 IP，0 表示不限制）
+./cfst-web -addr :8080 -db cfst.db -max-allip-ips 200000
 ```
 
 - `-addr`：HTTP 监听地址，默认 `:8080`。
-- `-data`：配置文件数据库路径，默认 `config.json`。
+- `-db`：SQLite 数据库路径，默认 `cfst.db`。
+- `-max-allip-ips`：`allip` 模式允许的最大 IP 数量，默认 `200000`；设为 `0` 取消限制（大网段有内存耗尽风险）。
 
 浏览器打开 `http://localhost:8080`。
 

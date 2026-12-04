@@ -90,12 +90,21 @@
       </el-form-item>
       <el-form-item>
         <template #label>
+          <span>每段随机 IP 数 (-random-ip-num)</span>
+          <el-tooltip :content="tips.randomIpNum" placement="top" :show-after="150">
+            <el-icon class="tip-icon"><QuestionFilled /></el-icon>
+          </el-tooltip>
+        </template>
+        <el-input-number v-model="form.randomIpNum" :min="1" :max="100" />
+      </el-form-item>
+      <el-form-item>
+        <template #label>
           <span>测速次数 (-t)</span>
           <el-tooltip :content="tips.pingTimes" placement="top" :show-after="150">
             <el-icon class="tip-icon"><QuestionFilled /></el-icon>
           </el-tooltip>
         </template>
-        <el-input-number v-model="form.pingTimes" :min="1" :max="20" />
+        <el-input-number v-model="form.pingTimes" :min="1" :max="100" />
       </el-form-item>
 
       <el-divider content-position="left">下载测速参数</el-divider>
@@ -194,6 +203,17 @@
         <el-input-number v-model="form.printNum" :min="0" :max="1000" />
       </el-form-item>
 
+      <el-divider content-position="left">Clash 配置生成</el-divider>
+      <el-form-item>
+        <template #label>
+          <span>生成节点数量 (前 N 名)</span>
+          <el-tooltip :content="tips.clashTopN" placement="top" :show-after="150">
+            <el-icon class="tip-icon"><QuestionFilled /></el-icon>
+          </el-tooltip>
+        </template>
+        <el-input-number v-model="form.clashTopN" :min="1" :max="100" />
+      </el-form-item>
+
       <el-divider content-position="left">开关</el-divider>
       <el-form-item>
         <template #label>
@@ -276,7 +296,9 @@ const tips = {
   httpingCFColo: '只测指定地区的 CF 节点，填 IATA 机场三字码，英文逗号分隔（如 HKG 香港、SIN 新加坡、TPE 台北、NRT 东京、ICN 首尔）。留空表示所有地区。仅 HTTPing 模式生效。',
   tcpPort: '延迟测速和下载测速使用的目标端口，默认 443（HTTPS）。',
   routines: '延迟测速的并发线程数。越大测速越快，但过高会占用大量连接和资源，还可能被网络限制导致超时。建议 100~200，网络环境差时适当调低。',
-  pingTimes: '每个 IP 进行延迟测速的次数，最终取平均值。默认 4 次即可。',
+  randomIpNum: '非 allip 模式下，每个 /24 段随机抽取的 IP 数量，段内会自动去重。默认 1；设为 10 时，原本每个 /24 抽 1 个变成抽 10 个，总测试数约放大 10 倍。allip 开启时该参数无效；IPv6 不受影响。',
+  clashTopN: '测速完成后，按最终结果顺序（下载速度降序）取前 N 个可用节点，使用 dev.yaml 的 &p 模板生成 Cloudflare-1...Cloudflare-N，并写入三个 Cloudflare 分组。默认 10。输出文件为 dev.yaml 同目录下的 yyyyMMddHHmmss.yaml。',
+  pingTimes: '每个 IP 进行延迟测速的次数，只对成功请求求平均；失败次数计入丢包率。测速次数越多，平均延迟和丢包率越准确，但耗时也更长。默认 10 次，可调到 100 次。',
   testCount: '延迟测速并排序后，从延迟最低的开始，进行真实下载测速的节点数量。默认 10。只会对这前 N 个节点做带宽测试，避免浪费流量。',
   downloadTime: '单个 IP 下载测速的最长时间（秒）。太短会导致测速结果偏低。建议 8~10 秒。',
   minSpeed: '只保留下载速度高于该值（MB/s）的节点。设为 0 表示不设下限。注意：设置下限后程序会测更多节点直到凑够数量，会消耗更多流量。',
@@ -288,7 +310,7 @@ const tips = {
   output: '测速结果 CSV 文件的保存路径。留空则默认以当前时间命名（格式 yyyyMMddHHmmss.csv）。',
   printNum: '测速完成后显示的结果条数，0 表示不显示结果。',
   disable: '开启后跳过下载测速，测速结果将按延迟排序（而非下载速度）。',
-  testAll: '开启后对 IP 段内的每个 IP 都测速（而非每个 /24 段随机一个）。仅支持 IPv4，IP 数量过大可能耗尽内存。',
+  testAll: '开启后对 IP 段内的每个 IP 都测速（而非每个 /24 段随机一个）。仅支持 IPv4，IP 数量过大可能耗尽内存。服务端默认限制 20 万 IP，可在启动时用 -max-allip-ips 调整，设为 0 则不限制。',
   debug: '开启后输出更详细的调试日志，便于排查测速失败的原因。',
   cronEnabled: '开启后按下面的 Cron 表达式定时自动执行测速。',
   cronExpr: '6 段式（含秒）Cron 表达式，例如「0 0 2 * * *」表示每天凌晨 2 点执行。',
@@ -304,7 +326,8 @@ function defaultForm() {
     httpingCFColo: 'HKG,SIN,TPE,KHH,NRT,KIX,ICN',
     tcpPort: 443,
     routines: 200,
-    pingTimes: 4,
+    randomIpNum: 1,
+    pingTimes: 10,
     testCount: 10,
     downloadTime: 10,
     minSpeed: 0,
@@ -315,6 +338,7 @@ function defaultForm() {
     ipText: '',
     output: '',
     printNum: 10,
+    clashTopN: 10,
     disable: false,
     testAll: false,
     debug: false,

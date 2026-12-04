@@ -11,6 +11,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -20,6 +21,8 @@ import (
 
 	"cfst-core/task"
 	"cfst-core/utils"
+
+	"cfst-web/internal/clashgen"
 
 	"cfst-web/internal/config"
 )
@@ -44,17 +47,21 @@ type Result struct {
 	EndTime    time.Time    `json:"endTime"`
 	Duration   string       `json:"duration"`
 	Items      []ResultItem `json:"items"`
-	Output     string       `json:"output"` // 结果 CSV 文件路径
-	Error      string       `json:"error"`  // 错误信息（如有）
+	Output     string       `json:"output"`    // 结果 CSV 文件路径
+	ClashFile  string       `json:"clashFile"` // 自动生成的 Clash YAML 文件名
+	ClashCount int          `json:"clashCount"`
+	Warning    string       `json:"warning"` // 非致命警告（如结果不足 N 个）
+	Error      string       `json:"error"`   // 错误信息（如有）
 }
 
 // RunMode 测速模式。
 type RunMode string
 
 const (
-	ModeFull  RunMode = "full"  // 一键测速：延迟 + 下载
-	ModePing  RunMode = "ping"  // 单测延迟
-	ModeSpeed RunMode = "speed" // 真实测速：对延迟结果做下载测速
+	ModeFull   RunMode = "full"   // 一键测速：延迟 + 下载
+	ModePing   RunMode = "ping"   // 单测延迟
+	ModeSpeed  RunMode = "speed"  // 真实测速：对延迟结果做下载测速
+	ModeRetest RunMode = "retest" // 优选复测：从延迟结果取前 N 个 IP，重新测延迟 + 下载
 )
 
 // Progress 测速过程中的进度信息，用于实时反馈。
@@ -62,6 +69,8 @@ type Progress struct {
 	Stage   string  `json:"stage"`   // 阶段：idle / pinging / downloading / done / error
 	Message string  `json:"message"` // 描述信息
 	Percent float64 `json:"percent"` // 进度百分比 0~100（粗略估算）
+	Current int     `json:"current"` // 当前已测地址数（从进度条解析，0 表示未知）
+	Total   int     `json:"total"`   // 本次总地址数（从进度条解析，0 表示未知）
 }
 
 // ProgressFunc 进度回调。
@@ -79,12 +88,21 @@ type Runner struct {
 	onLog      LogFunc
 	pingStore  *config.PingResultStore
 	speedStore *config.SpeedResultStore
+
+	progressMu    sync.Mutex
+	progressStage string // 当前阶段，供实时进度回调复用
+
+	hookMu       sync.Mutex
+	lastHookEmit time.Time
+
+	currentConfigID string // 当前正在执行的任务配置 ID，供页面刷新后恢复状态
 }
 
 type queuedJob struct {
 	cfg          *config.Config
 	mode         RunMode
 	pingResultID string
+	limit        int // retest 模式取前 N 个 IP
 	progress     ProgressFunc
 	done         chan *Result
 }
@@ -122,6 +140,13 @@ func (r *Runner) QueueLen() int {
 	return len(r.queue)
 }
 
+// CurrentConfigID 返回当前正在执行的任务配置 ID，空闲时返回空字符串。
+func (r *Runner) CurrentConfigID() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.currentConfigID
+}
+
 // Run 提交一个完整测速任务（延迟 + 下载），若当前有任务在执行则排队。
 // progress 为可选的进度回调（可为 nil）。返回结果 channel，测速完成后会向其中写入结果。
 func (r *Runner) Run(ctx context.Context, cfg *config.Config, progress ProgressFunc) <-chan *Result {
@@ -133,7 +158,17 @@ func (r *Runner) Run(ctx context.Context, cfg *config.Config, progress ProgressF
 //   - ModePing：单测延迟
 //   - ModeSpeed：真实测速（对 pingResultID 指定的延迟结果做下载测速；为空则用最新一条）
 func (r *Runner) RunStage(ctx context.Context, cfg *config.Config, mode RunMode, pingResultID string, progress ProgressFunc) <-chan *Result {
-	job := &queuedJob{cfg: cfg, mode: mode, pingResultID: pingResultID, progress: progress, done: make(chan *Result, 1)}
+	return r.submit(ctx, &queuedJob{cfg: cfg, mode: mode, pingResultID: pingResultID, progress: progress, done: make(chan *Result, 1)})
+}
+
+// RunRetest 从指定延迟结果中按「丢包率低 → 延迟低」取前 limit 个 IP，
+// 用当前配置重新测延迟，再对结果做下载测速。pingResultID 为空时用最新一条。
+func (r *Runner) RunRetest(ctx context.Context, cfg *config.Config, pingResultID string, limit int, progress ProgressFunc) <-chan *Result {
+	return r.submit(ctx, &queuedJob{cfg: cfg, mode: ModeRetest, pingResultID: pingResultID, limit: limit, progress: progress, done: make(chan *Result, 1)})
+}
+
+// submit 把任务放入串行队列并在需要时启动工作循环。
+func (r *Runner) submit(ctx context.Context, job *queuedJob) <-chan *Result {
 	r.mu.Lock()
 	r.queue = append(r.queue, job)
 	if !r.running {
@@ -150,14 +185,16 @@ func (r *Runner) workLoop(ctx context.Context) {
 		r.mu.Lock()
 		if len(r.queue) == 0 {
 			r.running = false
+			r.currentConfigID = ""
 			r.mu.Unlock()
 			return
 		}
 		job := r.queue[0]
 		r.queue = r.queue[1:]
+		r.currentConfigID = job.cfg.ID
 		r.mu.Unlock()
 
-		result := r.execute(ctx, job.cfg, job.mode, job.pingResultID, job.progress)
+		result := r.execute(ctx, job.cfg, job.mode, job.pingResultID, job.limit, job.progress)
 		job.done <- result
 
 		r.mu.Lock()
@@ -171,7 +208,7 @@ func (r *Runner) workLoop(ctx context.Context) {
 }
 
 // execute 执行单次测速，捕获 panic 以防全局状态问题导致服务崩溃。
-func (r *Runner) execute(ctx context.Context, cfg *config.Config, mode RunMode, pingResultID string, progress ProgressFunc) (result *Result) {
+func (r *Runner) execute(ctx context.Context, cfg *config.Config, mode RunMode, pingResultID string, limit int, progress ProgressFunc) (result *Result) {
 	result = &Result{
 		ConfigID:   cfg.ID,
 		ConfigName: cfg.Name,
@@ -186,14 +223,18 @@ func (r *Runner) execute(ctx context.Context, cfg *config.Config, mode RunMode, 
 		}
 	}()
 
-	// 0. 预校验（speed 模式不做延迟测速，跳过 IP 文件等校验）
-	if mode != ModeSpeed {
-		if err := precheck(cfg); err != nil {
-			result.Error = err.Error()
-			log.Printf("[runner] 测速预校验失败: %v", err)
-			send(progress, Progress{Stage: "error", Message: result.Error, Percent: 0})
-			return result
-		}
+	// 0. 预校验（speed/retest 的 IP 来自保存结果或筛选结果，不校验 IP 文件）
+	var checkErr error
+	if mode == ModeSpeed || mode == ModeRetest {
+		checkErr = precheckParams(cfg)
+	} else {
+		checkErr = precheck(cfg)
+	}
+	if checkErr != nil {
+		result.Error = checkErr.Error()
+		log.Printf("[runner] 测速预校验失败: %v", checkErr)
+		r.sendProgress(progress, Progress{Stage: "error", Message: result.Error, Percent: 0})
+		return result
 	}
 
 	// 1. 将配置写入 task / utils 全局变量
@@ -203,23 +244,41 @@ func (r *Runner) execute(ctx context.Context, cfg *config.Config, mode RunMode, 
 	restoreOutput := r.redirectOutput(cfg.ID)
 	defer restoreOutput()
 
-	// 2. 获取延迟测速数据：ping/full 模式现测，speed 模式从保存结果读取
+	// 1.2 注册进度回调：非 TTY 下进度条文本不会实时刷新，直接取内部计数更可靠
+	utils.SetProgressHook(func(current, total int64) {
+		r.emitProgressFromHook(progress, current, total)
+	})
+	defer utils.SetProgressHook(nil)
+
+	// 2. 获取延迟测速数据：ping/full/retest 模式现测，speed 模式从保存结果读取
 	var pingData utils.PingDelaySet
 	if mode == ModeSpeed {
 		loaded, err := r.loadPingData(pingResultID)
 		if err != nil {
 			result.Error = err.Error()
-			send(progress, Progress{Stage: "error", Message: result.Error, Percent: 0})
+			r.sendProgress(progress, Progress{Stage: "error", Message: result.Error, Percent: 0})
 			return result
 		}
 		pingData = loaded
-		send(progress, Progress{Stage: "downloading", Message: fmt.Sprintf("已加载延迟结果 %d 个 IP，开始下载测速", len(pingData)), Percent: 5})
+		r.sendProgress(progress, Progress{Stage: "downloading", Message: fmt.Sprintf("已加载延迟结果 %d 个 IP，开始下载测速", len(pingData)), Percent: 5})
 	} else {
-		send(progress, Progress{Stage: "pinging", Message: "开始延迟测速", Percent: 0})
+		r.sendProgress(progress, Progress{Stage: "pinging", Message: "开始延迟测速", Percent: 0})
 
-		// 2.1 叠加历史优选 IP（保持 ip.txt 随机测速逻辑，同时让历史优选节点持续参与测试）
-		cleanupPingInput := r.preparePingInput(cfg)
-		defer cleanupPingInput()
+		if mode == ModeRetest {
+			// 优选复测：只测从指定延迟结果中筛出的前 N 个 IP，不再叠加历史全量 IP。
+			ipText, err := r.loadRetestIPText(pingResultID, limit)
+			if err != nil {
+				result.Error = err.Error()
+				r.sendProgress(progress, Progress{Stage: "error", Message: result.Error, Percent: 0})
+				return result
+			}
+			task.IPText = ipText
+			r.sendProgress(progress, Progress{Stage: "pinging", Message: fmt.Sprintf("已选取前 %d 个 IP，开始优选复测", strings.Count(ipText, ",")+1), Percent: 0})
+		} else {
+			// 2.1 叠加历史优选 IP（保持 ip.txt 随机测速逻辑，同时让历史优选节点持续参与测试）
+			cleanupPingInput := r.preparePingInput(cfg)
+			defer cleanupPingInput()
+		}
 
 		// 3. 延迟测速
 		task.InitRandSeed()
@@ -227,13 +286,13 @@ func (r *Runner) execute(ctx context.Context, cfg *config.Config, mode RunMode, 
 		// 先丢弃丢包率超阈值的 IP，再丢弃延迟超范围的 IP，最后按延迟升序排序
 		pingData = filterAndSortPing(pingData)
 
-		send(progress, Progress{Stage: "pinging", Message: fmt.Sprintf("延迟测速完成，可用 IP %d 个", len(pingData)), Percent: 50})
+		r.sendProgress(progress, Progress{Stage: "pinging", Message: fmt.Sprintf("延迟测速完成，可用 IP %d 个", len(pingData)), Percent: 50})
 
 		// 3.1 若过滤后没有任何可用 IP，给出明确提示而非静默跳过
 		if len(pingData) == 0 {
 			result.Error = "延迟测速后没有找到满足条件的 IP。请检查过滤条件是否过严（如匹配地区、延迟上限、丢包率上限），或测速地址是否可用。"
 			log.Printf("[runner] 测速完成但无满足条件的 IP，配置: %+v", cfg)
-			send(progress, Progress{Stage: "error", Message: result.Error, Percent: 50})
+			r.sendProgress(progress, Progress{Stage: "error", Message: result.Error, Percent: 50})
 			return result
 		}
 
@@ -245,33 +304,71 @@ func (r *Runner) execute(ctx context.Context, cfg *config.Config, mode RunMode, 
 		// 3.3 单测延迟：只返回延迟结果，不做下载测速
 		if mode == ModePing {
 			result.Items = collectPingItems(pingData)
-			send(progress, Progress{Stage: "done", Message: fmt.Sprintf("延迟测速完成，共 %d 个 IP", len(pingData)), Percent: 100})
+			r.sendProgress(progress, Progress{Stage: "done", Message: fmt.Sprintf("延迟测速完成，共 %d 个 IP", len(pingData)), Percent: 100})
 			return result
 		}
 	}
 
-	// 4. 下载测速（full / speed 模式）
-	send(progress, Progress{Stage: "downloading", Message: "开始下载测速", Percent: 55})
+	// 4. 下载测速（full / speed / retest 模式）
+	r.sendProgress(progress, Progress{Stage: "downloading", Message: "开始下载测速", Percent: 55})
 	speedData := task.TestDownloadSpeed(pingData)
 
-	send(progress, Progress{Stage: "downloading", Message: fmt.Sprintf("下载测速完成，结果 %d 条", len(speedData)), Percent: 90})
+	r.sendProgress(progress, Progress{Stage: "downloading", Message: fmt.Sprintf("下载测速完成，结果 %d 条", len(speedData)), Percent: 90})
 
 	// 5. 收集结果
 	result.Items = collectItems([]utils.CloudflareIPData(speedData))
+
+	// 5.1 按最终结果顺序生成 Clash 配置（仅成功且有下载速度的节点）
+	r.generateClashConfig(cfg, result)
 
 	// 6. 保存测速结果到 SQLite（替代 CSV 文件输出）
 	if err := r.saveSpeedResult(result); err != nil {
 		log.Printf("[runner] 保存测速结果失败: %v", err)
 	}
 
-	send(progress, Progress{Stage: "done", Message: "测速完成", Percent: 100})
+	r.sendProgress(progress, Progress{Stage: "done", Message: "测速完成", Percent: 100})
 	return result
+}
+
+// generateClashConfig 按最终结果顺序取前 ClashTopN 个有效 IP，生成带时间戳的 YAML。
+func (r *Runner) generateClashConfig(cfg *config.Config, result *Result) {
+	ips := make([]string, 0, cfg.ClashTopN)
+	seen := make(map[string]bool, cfg.ClashTopN)
+	for _, item := range result.Items {
+		if item.DownloadSpeed <= 0 || item.IP == "" || seen[item.IP] {
+			continue
+		}
+		seen[item.IP] = true
+		ips = append(ips, item.IP)
+		if len(ips) >= cfg.ClashTopN {
+			break
+		}
+	}
+	if len(ips) == 0 {
+		result.Warning = "没有可用的测速结果，未生成 Clash 配置"
+		log.Printf("[runner] 未生成 Clash 配置: %s", result.Warning)
+		return
+	}
+
+	generated, err := clashgen.Generate(clashgen.DefaultTemplate, cfg.ClashTopN, ips)
+	if err != nil {
+		result.Warning = "生成 Clash 配置失败: " + err.Error()
+		log.Printf("[runner] %s", result.Warning)
+		return
+	}
+	result.ClashFile = filepath.Base(generated.Path)
+	result.ClashCount = generated.Count
+	if generated.Count < cfg.ClashTopN {
+		result.Warning = fmt.Sprintf("测速结果只有 %d 个，已按实际数量生成（配置要求 %d 个）", generated.Count, cfg.ClashTopN)
+	}
+	log.Printf("[runner] 已生成 Clash 配置: %s（%d 个节点）", generated.Path, generated.Count)
 }
 
 // applyConfig 将配置写入 task / utils 包的全局变量。
 // 由于 runner 采用串行队列，同一时刻只有一个任务执行，此处无需加锁。
 func applyConfig(cfg *config.Config) {
 	task.Routines = cfg.Routines
+	task.RandomIPNum = cfg.RandomIPNum
 	task.PingTimes = cfg.PingTimes
 	task.TestCount = cfg.TestCount
 	task.Timeout = time.Duration(cfg.DownloadTime) * time.Second
@@ -471,6 +568,46 @@ func (r *Runner) loadPingData(pingResultID string) (utils.PingDelaySet, error) {
 	return set, nil
 }
 
+// loadRetestIPText 从指定延迟结果中按「丢包率升序、延迟升序」取前 limit 个 IP，
+// 返回可直接写入 task.IPText 的逗号分隔 IP 列表。
+func (r *Runner) loadRetestIPText(pingResultID string, limit int) (string, error) {
+	if r.pingStore == nil {
+		return "", fmt.Errorf("延迟结果存储未初始化")
+	}
+	set, err := r.loadPingData(pingResultID)
+	if err != nil {
+		return "", err
+	}
+	sort.SliceStable(set, func(i, j int) bool {
+		li, lj := lossRate(set[i]), lossRate(set[j])
+		if li != lj {
+			return li < lj
+		}
+		return set[i].Delay < set[j].Delay
+	})
+	if limit <= 0 || limit > len(set) {
+		limit = len(set)
+	}
+	ips := make([]string, 0, limit)
+	for i := 0; i < limit; i++ {
+		if set[i].IP != nil {
+			ips = append(ips, set[i].IP.String())
+		}
+	}
+	if len(ips) == 0 {
+		return "", fmt.Errorf("延迟结果中没有有效的 IP")
+	}
+	return strings.Join(ips, ","), nil
+}
+
+// lossRate 返回单条延迟结果的丢包率。
+func lossRate(v utils.CloudflareIPData) float32 {
+	if v.Sended <= 0 {
+		return 0
+	}
+	return float32(v.Sended-v.Received) / float32(v.Sended)
+}
+
 // preparePingInput 在延迟测速前，把历史优选 IP 叠加到测速输入中。
 // 保持原有「从 ip.txt / 指定 IP 段测速」的逻辑不变，同时把历史延迟结果里的
 // 优选 IP（去重）作为精确 IP 加入本次测速，让它们持续参与延迟测试、不被丢弃。
@@ -533,10 +670,44 @@ func round2(f float64) float64 {
 	return float64(int(f*100+0.5)) / 100
 }
 
-func send(progress ProgressFunc, p Progress) {
+// sendProgress 发送进度并记录当前阶段，便于实时进度回调继承阶段。
+func (r *Runner) sendProgress(progress ProgressFunc, p Progress) {
+	r.progressMu.Lock()
+	if p.Stage != "" {
+		r.progressStage = p.Stage
+	} else {
+		p.Stage = r.progressStage
+		// 进度条输出可能晚于完成/错误消息到达，此时不再继承错误阶段
+		if p.Stage == "error" || p.Stage == "done" {
+			p.Stage = "pinging"
+		}
+	}
+	r.progressMu.Unlock()
 	if progress != nil {
 		progress(p)
 	}
+}
+
+// emitProgressFromHook 接收 cfst-core 内部进度回调，节流后推送给前端。
+func (r *Runner) emitProgressFromHook(progress ProgressFunc, current, total int64) {
+	if total <= 0 {
+		return
+	}
+	now := time.Now()
+	r.hookMu.Lock()
+	if current < total && now.Sub(r.lastHookEmit) < 100*time.Millisecond {
+		r.hookMu.Unlock()
+		return
+	}
+	r.lastHookEmit = now
+	r.hookMu.Unlock()
+
+	r.sendProgress(progress, Progress{
+		Message: "测速中",
+		Percent: float64(current) * 100 / float64(total),
+		Current: int(current),
+		Total:   int(total),
+	})
 }
 
 // emitLog 将捕获到的命令行输出行通过 onLog 回调推送出去。
@@ -610,11 +781,11 @@ func splitOutputLines(data []byte, atEOF bool) (advance int, token []byte, err e
 	return 0, nil, nil
 }
 
-// maxTestAllIPs 是 allip 模式允许的最大 IP 数量。
+// MaxTestAllIPs 是 allip 模式允许的最大 IP 数量，由服务启动参数 -max-allip-ips 配置。
 // allip 模式会把每个 CIDR 段内的所有 IP 一次性加载进内存并逐一测速，
 // 对于 /12、/15 这样的大网段会产生上百万个 IP，极易导致内存耗尽（OOM）
-// 使整个 Web 服务被操作系统杀死。因此这里设置一个保护上限。
-const maxTestAllIPs = 200000
+// 使整个 Web 服务被操作系统杀死。设为 0 表示不限制（风险自负）。
+var MaxTestAllIPs = 200000
 
 // precheck 在真正执行测速前做输入校验，避免 task 包内部因
 // 文件缺失、格式错误等问题调用 log.Fatal 导致进程崩溃。
@@ -635,21 +806,32 @@ func precheck(cfg *config.Config) error {
 		lines = strings.Split(string(data), "\n")
 	}
 
-	// allip 模式：估算总 IP 数量，防止超大网段导致 OOM
-	if cfg.TestAll {
+	// allip 模式：估算总 IP 数量，防止超大网段导致 OOM；上限为 0 时不限制
+	if cfg.TestAll && MaxTestAllIPs > 0 {
 		if n, err := estimateIPCount(lines); err != nil {
 			return err
-		} else if n > maxTestAllIPs {
-			return fmt.Errorf("测速全部 IP（allip）模式下共 %d 个 IP，超过安全上限 %d，请缩小 IP 段范围或关闭 allip 选项，否则会导致服务内存耗尽", n, maxTestAllIPs)
+		} else if n > MaxTestAllIPs {
+			return fmt.Errorf("测速全部 IP（allip）模式下共 %d 个 IP，超过安全上限 %d，请缩小 IP 段范围、调大服务参数 -max-allip-ips 或设为 0 取消限制，否则可能导致服务内存耗尽", n, MaxTestAllIPs)
 		}
 	}
 
-	// 参数合理性校验：过高的并发线程与测速次数会导致文件句柄/连接数耗尽。
+	return precheckParams(cfg)
+}
+
+// precheckParams 校验与 IP 来源无关的参数，speed/retest 模式也适用。
+func precheckParams(cfg *config.Config) error {
+	// 过高的并发线程与测速次数会导致文件句柄/连接数耗尽。
 	if cfg.Routines > 1000 {
 		return fmt.Errorf("并发线程数 %d 过大（上限 1000），请调低「并发线程」参数", cfg.Routines)
 	}
-	if cfg.PingTimes > 20 {
-		return fmt.Errorf("延迟测速次数 %d 过大（上限 20），请调低「延迟测速次数」参数，默认 4 即可", cfg.PingTimes)
+	if cfg.PingTimes > 100 {
+		return fmt.Errorf("延迟测速次数 %d 过大（上限 100），请调低「延迟测速次数」参数", cfg.PingTimes)
+	}
+	if cfg.RandomIPNum < 1 || cfg.RandomIPNum > 100 {
+		return fmt.Errorf("每段随机 IP 数 %d 超出范围（1~100），请调整「每段随机 IP 数」参数", cfg.RandomIPNum)
+	}
+	if cfg.ClashTopN < 1 || cfg.ClashTopN > 100 {
+		return fmt.Errorf("Clash 节点数量 %d 超出范围（1~100），请调整「Clash 节点数量」参数", cfg.ClashTopN)
 	}
 	return nil
 }
@@ -684,7 +866,7 @@ func estimateIPCount(lines []string) (int, error) {
 		n := 1 << (bits - ones)
 		if bits == 128 {
 			// IPv6 段不做精确估算（数量天文数字），直接视为超大，触发保护。
-			n = maxTestAllIPs + 1
+			n = MaxTestAllIPs + 1
 		}
 		total += n
 	}

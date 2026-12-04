@@ -9,7 +9,12 @@
         :status="progress.stage === 'error' ? 'exception' : undefined"
         style="flex: 1"
       />
-      <span v-if="progress" class="muted">{{ progress.message }}</span>
+      <span v-if="progress" class="muted">
+        {{ progress.message }}
+        <template v-if="progress.total > 0">
+          · 第 {{ Number(progress.current || 0).toLocaleString() }} / {{ Number(progress.total).toLocaleString() }} 个
+        </template>
+      </span>
     </div>
 
     <!-- 错误提示 -->
@@ -21,6 +26,25 @@
       show-icon
       style="margin-bottom: 12px"
     />
+
+    <!-- 非致命警告，例如结果不足 N 个 -->
+    <el-alert
+      v-if="result && result.warning"
+      :title="result.warning"
+      type="warning"
+      :closable="false"
+      show-icon
+      style="margin-bottom: 12px"
+    />
+
+    <!-- 自动生成的 Clash 配置下载 -->
+    <div v-if="result && result.clashFile" class="result-meta" style="margin-bottom: 12px">
+      已生成 Clash 配置：
+      <el-link type="primary" :href="`/api/clash/download/${result.clashFile}`" target="_blank">
+        {{ result.clashFile }}
+      </el-link>
+      <span class="muted">（{{ result.clashCount }} 个节点）</span>
+    </div>
 
     <!-- 结果表格 -->
     <template v-if="result && result.items && result.items.length">
@@ -52,7 +76,7 @@
 
     <!-- 空状态 -->
     <div v-else-if="!loading" class="result-empty">
-      {{ result && result.error ? '测速失败，详见上方错误信息' : '暂无测速结果，请点击「一键测速」「单测延迟」或「真实测速」开始' }}
+      {{ result && result.error ? '测速失败，详见上方错误信息' : '暂无测速结果，请点击「一键测速」「单测延迟」「真实测速」或「优选复测」开始' }}
     </div>
   </div>
 </template>

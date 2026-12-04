@@ -16,6 +16,8 @@ const defaultInputFile = "ip.txt"
 var (
 	// TestAll test all ip
 	TestAll = false
+	// RandomIPNum 是每个 /24 段在非 allip 模式下随机抽取的 IP 数量（去重）
+	RandomIPNum = 1
 	// IPFile is the filename of IP Rangs
 	IPFile = defaultInputFile
 	IPText string
@@ -109,8 +111,23 @@ func (r *IPRanges) chooseIPv4() {
 				for i := 0; i <= int(hosts); i++ { // 遍历 IP 最后一段最小值到最大值
 					r.appendIPv4(byte(i) + minIP)
 				}
-			} else { // 随机 IP 的最后一段 0.0.0.X
-				r.appendIPv4(minIP + randIPEndWith(hosts))
+			} else { // 随机 IP 的最后一段 0.0.0.X，可配置一个 /24 内抽取多个不重复 IP
+				n := RandomIPNum
+				if n < 1 {
+					n = 1
+				}
+				if n > int(hosts) {
+					n = int(hosts)
+				}
+				seen := make(map[byte]struct{}, n)
+				for len(seen) < n {
+					offset := randIPEndWith(hosts)
+					if _, ok := seen[offset]; ok {
+						continue
+					}
+					seen[offset] = struct{}{}
+					r.appendIPv4(minIP + offset)
+				}
 			}
 			r.firstIP[14]++ // 0.0.(X+1).X
 			if r.firstIP[14] == 0 {

@@ -16,6 +16,10 @@ export const deleteConfig = (id) => http.delete(`/configs/${id}`).then(r => r.da
 // ---- 测速执行 ----
 export const runSpeedTest = (configId, mode = 'full', pingResultId = '') =>
   http.post('/run', { configId, mode, pingResultId }).then(r => r.data)
+export const runRetest = (configId, pingResultId, limit = 100) =>
+  http.post('/run', { configId, mode: 'retest', pingResultId, limit }).then(r => r.data)
+export const generateClashFromSpeedResult = (id) =>
+  http.post(`/speed-results/${id}/clash`).then(r => r.data)
 export const getStatus = () => http.get('/status').then(r => r.data)
 
 // ---- 延迟测速结果（IP 列表）----
@@ -24,6 +28,25 @@ export const deletePingResult = (id) => http.delete(`/ping-results/${id}`).then(
 
 // ---- 定时任务 ----
 export const reloadScheduler = () => http.post('/scheduler/reload').then(r => r.data)
+
+// ---- CSV 导出 ----
+function downloadBlob(blob, filename) {
+  const url = window.URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.setAttribute('download', filename)
+  document.body.appendChild(link)
+  link.click()
+  document.body.removeChild(link)
+  window.URL.revokeObjectURL(url)
+}
+
+export const exportCSV = (type) => {
+  const names = { configs: 'cfst-configs.csv', ping: 'cfst-ping-results.csv', speed: 'cfst-speed-results.csv' }
+  return http.get(`/export/csv/${type}`, { responseType: 'blob' }).then((r) => {
+    downloadBlob(new Blob([r.data], { type: 'text/csv;charset=utf-8' }), names[type] || `cfst-${type}.csv`)
+  })
+}
 
 // ---- 数据库一键导出/导入（迁移） ----
 export const exportDB = () => {

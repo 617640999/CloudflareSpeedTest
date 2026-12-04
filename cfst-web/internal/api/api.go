@@ -4,11 +4,15 @@ package api
 
 import (
 	"context"
+	"encoding/csv"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -16,6 +20,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 
+	"cfst-web/internal/clashgen"
 	"cfst-web/internal/config"
 	"cfst-web/internal/runner"
 	"cfst-web/internal/scheduler"
@@ -31,7 +36,22 @@ type Server struct {
 
 	// hub 用于广播进度信息给所有 WebSocket 客户端
 	hub *wsHub
+
+	// snapshot 用于页面刷新后补发当前进度、最近日志和最近结果
+	snapshotMu           sync.RWMutex
+	lastProgress         *runner.Progress
+	lastProgressConfigID string
+	lastResult           *runner.Result
+	logHistory           []wsLogEntry
 }
+
+// wsLogEntry 一条可回放的运行日志。
+type wsLogEntry struct {
+	configID string
+	line     string
+}
+
+const maxReplayLogs = 2000
 
 // wsHub 维护所有 WebSocket 连接并广播消息。
 type wsHub struct {
@@ -64,6 +84,50 @@ func (h *wsHub) broadcast(v interface{}) {
 	}
 }
 
+func wsMessageBytes(v interface{}) []byte {
+	data, _ := json.Marshal(v)
+	return data
+}
+
+// rememberProgress 记录最新进度，供新连接的客户端回放。
+func (s *Server) rememberProgress(configID string, p runner.Progress) {
+	s.snapshotMu.Lock()
+	defer s.snapshotMu.Unlock()
+	cp := p
+	s.lastProgress = &cp
+	s.lastProgressConfigID = configID
+}
+
+// rememberResult 记录最近一次结果，供新连接的客户端回放。
+func (s *Server) rememberResult(result *runner.Result) {
+	if result == nil {
+		return
+	}
+	s.snapshotMu.Lock()
+	defer s.snapshotMu.Unlock()
+	cp := *result
+	s.lastResult = &cp
+}
+
+// rememberLog 记录最近的运行日志，超出上限时丢弃最早的部分。
+func (s *Server) rememberLog(configID, line string) {
+	s.snapshotMu.Lock()
+	defer s.snapshotMu.Unlock()
+	s.logHistory = append(s.logHistory, wsLogEntry{configID: configID, line: line})
+	if len(s.logHistory) > maxReplayLogs {
+		s.logHistory = append([]wsLogEntry(nil), s.logHistory[len(s.logHistory)-maxReplayLogs:]...)
+	}
+}
+
+// clearReplayState 在提交新任务时清空上一次任务的进度与日志快照。
+func (s *Server) clearReplayState() {
+	s.snapshotMu.Lock()
+	defer s.snapshotMu.Unlock()
+	s.lastProgress = nil
+	s.lastProgressConfigID = ""
+	s.logHistory = nil
+}
+
 // NewServer 创建 HTTP 服务实例。
 func NewServer(store *config.Store, pingStore *config.PingResultStore, speedStore *config.SpeedResultStore, r *runner.Runner, sch *scheduler.Scheduler) *Server {
 	s := &Server{
@@ -76,13 +140,15 @@ func NewServer(store *config.Store, pingStore *config.PingResultStore, speedStor
 	}
 	// 将 runner 的进度与任务完成事件接入 hub
 	r.SetOnJobDone(func(result *runner.Result) {
+		s.rememberResult(result)
 		s.hub.broadcast(map[string]interface{}{
 			"type":   "job_done",
 			"result": result,
 		})
 	})
-	// 将 cfst-core 的命令行输出实时广播到前端
+	// 将 cfst-core 的命令行输出实时广播到前端，并保留最近若干行用于刷新回放
 	r.SetOnLog(func(configID, line string) {
+		s.rememberLog(configID, line)
 		s.hub.broadcast(map[string]interface{}{
 			"type":     "log",
 			"configId": configID,
@@ -109,6 +175,8 @@ func (s *Server) SetupRouter(staticFS http.FileSystem) *gin.Engine {
 
 		// 数据库一键导出/导入（迁移）
 		api.GET("/export", s.exportDB)
+		api.GET("/export/csv/:type", s.exportCSV)
+		api.GET("/clash/download/:filename", s.downloadClash)
 		api.POST("/import", s.importDB)
 
 		// 测速执行
@@ -122,6 +190,7 @@ func (s *Server) SetupRouter(staticFS http.FileSystem) *gin.Engine {
 		// 测速结果（替代 CSV 文件）
 		api.GET("/speed-results", s.listSpeedResults)
 		api.DELETE("/speed-results/:id", s.deleteSpeedResult)
+		api.POST("/speed-results/:id/clash", s.generateClashFromSpeedResult)
 
 		// 定时任务
 		api.POST("/scheduler/reload", s.reloadScheduler)
@@ -242,6 +311,122 @@ func (s *Server) exportDB(c *gin.Context) {
 	c.FileAttachment(tmpPath, "cfst-backup.db")
 }
 
+// exportCSV 将配置、延迟结果或最终测速结果导出为 UTF-8 BOM CSV，便于 Excel 直接打开。
+func (s *Server) exportCSV(c *gin.Context) {
+	var filename string
+	var header []string
+	rows := make([][]string, 0)
+
+	switch c.Param("type") {
+	case "configs":
+		list, err := s.store.Load()
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
+		filename = "cfst-configs.csv"
+		header = []string{
+			"ID", "名称", "描述", "创建时间", "更新时间",
+			"并发线程", "每段随机IP数", "测速次数", "下载测速数量", "下载测速时间(秒)", "TCP端口", "测速地址",
+			"HTTPing", "有效状态码", "地区码", "延迟上限(ms)", "延迟下限(ms)", "丢包率上限", "速度下限(MB/s)",
+			"显示数量", "Clash节点数量", "IP段文件", "IP段文本", "测速全部IP", "禁用下载测速", "调试模式", "Cron表达式", "定时任务启用",
+		}
+		for _, cfg := range list {
+			rows = append(rows, []string{
+				cfg.ID, cfg.Name, cfg.Description, formatCSVTime(cfg.CreatedAt), formatCSVTime(cfg.UpdatedAt),
+				strconv.Itoa(cfg.Routines), strconv.Itoa(cfg.RandomIPNum), strconv.Itoa(cfg.PingTimes),
+				strconv.Itoa(cfg.TestCount), strconv.Itoa(cfg.DownloadTime), strconv.Itoa(cfg.TCPPort), cfg.URL,
+				boolText(cfg.Httping), strconv.Itoa(cfg.HttpingStatusCode), cfg.HttpingCFColo,
+				strconv.Itoa(cfg.MaxDelay), strconv.Itoa(cfg.MinDelay), formatFloat(cfg.MaxLossRate*100, 2) + "%",
+				formatFloat(cfg.MinSpeed, 2), strconv.Itoa(cfg.PrintNum), strconv.Itoa(cfg.ClashTopN), cfg.IPFile, cfg.IPText,
+				boolText(cfg.TestAll), boolText(cfg.Disable), boolText(cfg.Debug), cfg.CronExpr, boolText(cfg.CronEnabled),
+			})
+		}
+	case "ping":
+		list, err := s.pingStore.Load()
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
+		filename = "cfst-ping-results.csv"
+		header = []string{"结果ID", "结果名称", "配置名称", "创建时间", "IP", "平均延迟(ms)", "丢包率", "发送", "接收", "地区"}
+		for _, pr := range list {
+			for _, item := range pr.Items {
+				rows = append(rows, []string{
+					pr.ID, pr.Name, pr.ConfigName, formatCSVTime(pr.CreatedAt), item.IP,
+					formatFloat(item.DelayMs, 2), formatFloat(item.LossRate*100, 2) + "%",
+					strconv.Itoa(item.Sended), strconv.Itoa(item.Received), item.Colo,
+				})
+			}
+		}
+	case "speed":
+		list, err := s.speedStore.Load()
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
+		filename = "cfst-speed-results.csv"
+		header = []string{"结果ID", "配置名称", "模式", "开始时间", "结束时间", "耗时", "IP", "平均延迟(ms)", "丢包率", "发送", "接收", "下载速度(MB/s)", "地区"}
+		for _, sr := range list {
+			for _, item := range sr.Items {
+				rows = append(rows, []string{
+					sr.ID, sr.ConfigName, sr.Mode, formatCSVTime(sr.StartTime), formatCSVTime(sr.EndTime), sr.Duration,
+					item.IP, formatFloat(item.DelayMs, 2), formatFloat(item.LossRate*100, 2) + "%",
+					strconv.Itoa(item.Sended), strconv.Itoa(item.Received), formatFloat(item.DownloadSpeed, 2), item.Colo,
+				})
+			}
+		}
+	default:
+		c.JSON(http.StatusNotFound, gin.H{"error": "未知的 CSV 导出类型"})
+		return
+	}
+
+	c.Header("Content-Type", "text/csv; charset=utf-8")
+	c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+	c.Status(http.StatusOK)
+	_, _ = c.Writer.Write([]byte{0xEF, 0xBB, 0xBF}) // Excel 中文兼容
+	w := csv.NewWriter(c.Writer)
+	_ = w.Write(header)
+	for _, row := range rows {
+		_ = w.Write(row)
+	}
+	w.Flush()
+}
+
+var generatedClashName = regexp.MustCompile(`^\d{14}(-\d+)?\.yaml$`)
+
+// downloadClash 下载自动生成的 Clash 配置，只允许时间戳命名的 YAML。
+func (s *Server) downloadClash(c *gin.Context) {
+	name := c.Param("filename")
+	if filepath.Base(name) != name || !generatedClashName.MatchString(name) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "非法的文件名"})
+		return
+	}
+	if _, err := os.Stat(name); err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "文件不存在"})
+		return
+	}
+	c.FileAttachment(name, name)
+}
+
+func formatCSVTime(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.Format("2006-01-02 15:04:05")
+}
+
+func formatFloat(v float64, precision int) string {
+	return strconv.FormatFloat(v, 'f', precision, 64)
+}
+
+func boolText(v bool) string {
+	if v {
+		return "是"
+	}
+	return "否"
+}
+
 // importDB 上传一个 .db 备份文件，将其中的数据导入当前数据库。
 // 默认合并导入；若请求携带 ?replace=1 则先清空对应表再导入。
 func (s *Server) importDB(c *gin.Context) {
@@ -309,18 +494,22 @@ func (s *Server) importDBFromFile(path string, replace bool) error {
 
 // runSpeedTest 提交测速任务。请求体字段：
 //   - configId：配置 ID（可选，缺省用默认配置）
-//   - mode：测速模式 full（一键）/ ping（单测延迟）/ speed（真实测速），缺省 full
-//   - pingResultId：speed 模式使用的延迟结果 ID，缺省用最新一条
+//   - mode：测速模式 full（一键）/ ping（单测延迟）/ speed（真实测速）/ retest（优选复测），缺省 full
+//   - pingResultId：speed/retest 模式使用的延迟结果 ID，缺省用最新一条
+//   - limit：retest 模式按「丢包率低 → 延迟低」取前 N 项，缺省 100
 func (s *Server) runSpeedTest(c *gin.Context) {
 	var req struct {
 		ConfigID     string `json:"configId"`
 		Mode         string `json:"mode"`
 		PingResultID string `json:"pingResultId"`
+		Limit        int    `json:"limit"`
 	}
 	_ = c.ShouldBindJSON(&req)
 
 	mode := runner.RunMode(req.Mode)
-	if mode != runner.ModePing && mode != runner.ModeSpeed {
+	switch mode {
+	case runner.ModePing, runner.ModeSpeed, runner.ModeRetest:
+	default:
 		mode = runner.ModeFull
 	}
 
@@ -336,14 +525,26 @@ func (s *Server) runSpeedTest(c *gin.Context) {
 		cfg = config.Default()
 	}
 
-	// 提交任务（进度通过 WebSocket 广播）
-	done := s.runner.RunStage(context.Background(), cfg, mode, req.PingResultID, func(p runner.Progress) {
+	// 提交任务前清空上一次的进度/日志快照（进度和日志通过 WebSocket 广播）
+	s.clearReplayState()
+	progressCB := func(p runner.Progress) {
+		s.rememberProgress(cfg.ID, p)
 		s.hub.broadcast(map[string]interface{}{
 			"type":     "progress",
 			"configId": cfg.ID,
 			"progress": p,
 		})
-	})
+	}
+	var done <-chan *runner.Result
+	if mode == runner.ModeRetest {
+		limit := req.Limit
+		if limit <= 0 {
+			limit = 100
+		}
+		done = s.runner.RunRetest(context.Background(), cfg, req.PingResultID, limit, progressCB)
+	} else {
+		done = s.runner.RunStage(context.Background(), cfg, mode, req.PingResultID, progressCB)
+	}
 
 	// 立即返回受理成功，结果异步返回
 	c.JSON(http.StatusAccepted, gin.H{
@@ -355,6 +556,7 @@ func (s *Server) runSpeedTest(c *gin.Context) {
 	// 后台等待结果并通过 WebSocket 广播（避免阻塞请求）
 	go func() {
 		result := <-done
+		s.rememberResult(result)
 		s.hub.broadcast(map[string]interface{}{
 			"type":     "result",
 			"configId": cfg.ID,
@@ -412,6 +614,55 @@ func (s *Server) listSpeedResults(c *gin.Context) {
 }
 
 // deleteSpeedResult 删除一条测速结果。
+// generateClashFromSpeedResult 按某条历史测速结果重新生成 Clash YAML。
+func (s *Server) generateClashFromSpeedResult(c *gin.Context) {
+	sr, err := s.speedStore.Get(c.Param("id"))
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+		return
+	}
+
+	topN := clashgen.DefaultTopN
+	if cfg, err := s.store.Get(sr.ConfigID); err == nil && cfg.ClashTopN > 0 {
+		topN = cfg.ClashTopN
+	}
+
+	items := append([]config.SpeedResultItem(nil), sr.Items...)
+	sort.SliceStable(items, func(i, j int) bool {
+		return items[i].DownloadSpeed > items[j].DownloadSpeed
+	})
+	ips := make([]string, 0, topN)
+	seen := make(map[string]bool, topN)
+	for _, item := range items {
+		if item.DownloadSpeed <= 0 || item.IP == "" || seen[item.IP] {
+			continue
+		}
+		seen[item.IP] = true
+		ips = append(ips, item.IP)
+		if len(ips) >= topN {
+			break
+		}
+	}
+	if len(ips) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "该测速结果中没有带下载速度的可用 IP，无法生成 Clash 配置"})
+		return
+	}
+
+	generated, err := clashgen.Generate(clashgen.DefaultTemplate, topN, ips)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	resp := gin.H{
+		"clashFile":  filepath.Base(generated.Path),
+		"clashCount": generated.Count,
+	}
+	if generated.Count < topN {
+		resp["warning"] = fmt.Sprintf("该结果只有 %d 个可用节点，已按实际数量生成（配置要求 %d 个）", generated.Count, topN)
+	}
+	c.JSON(http.StatusOK, resp)
+}
+
 func (s *Server) deleteSpeedResult(c *gin.Context) {
 	if err := s.speedStore.Delete(c.Param("id")); err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
@@ -436,6 +687,50 @@ var upgrader = websocket.Upgrader{
 	WriteBufferSize: 1024,
 }
 
+// replayTo 向新连接的客户端补发当前任务现场：状态、最新进度、最近日志、最近结果。
+func (s *Server) replayTo(conn *websocket.Conn) {
+	running := s.runner.IsRunning()
+	s.hub.write(conn, websocket.TextMessage, wsMessageBytes(map[string]interface{}{
+		"type":     "status",
+		"running":  running,
+		"queueLen": s.runner.QueueLen(),
+		"configId": s.runner.CurrentConfigID(),
+	}))
+
+	s.snapshotMu.RLock()
+	progress := s.lastProgress
+	progressConfigID := s.lastProgressConfigID
+	logs := append([]wsLogEntry(nil), s.logHistory...)
+	result := s.lastResult
+	s.snapshotMu.RUnlock()
+
+	if progress != nil {
+		p := *progress
+		s.hub.write(conn, websocket.TextMessage, wsMessageBytes(map[string]interface{}{
+			"type":     "progress",
+			"configId": progressConfigID,
+			"progress": p,
+			"replay":   true,
+		}))
+	}
+	for _, l := range logs {
+		s.hub.write(conn, websocket.TextMessage, wsMessageBytes(map[string]interface{}{
+			"type":     "log",
+			"configId": l.configID,
+			"line":     l.line,
+			"replay":   true,
+		}))
+	}
+	if result != nil && !running {
+		s.hub.write(conn, websocket.TextMessage, wsMessageBytes(map[string]interface{}{
+			"type":     "result",
+			"configId": result.ConfigID,
+			"result":   result,
+			"replay":   true,
+		}))
+	}
+}
+
 func (s *Server) wsHandler(c *gin.Context) {
 	conn, err := upgrader.Upgrade(c.Writer, c.Request, nil)
 	if err != nil {
@@ -445,14 +740,8 @@ func (s *Server) wsHandler(c *gin.Context) {
 	s.hub.clients[conn] = true
 	s.hub.mu.Unlock()
 
-	// 连接建立后，立即推送当前状态
-	s.hub.writeMu.Lock()
-	_ = conn.WriteJSON(map[string]interface{}{
-		"type":    "status",
-		"running": s.runner.IsRunning(),
-		"queueLen": s.runner.QueueLen(),
-	})
-	s.hub.writeMu.Unlock()
+	// 连接建立后回放当前状态、进度、日志和最近结果，使刷新页面后仍能看到现场
+	s.replayTo(conn)
 
 	// 读循环：用于检测客户端断开，并支持 ping/pong 保活
 	go func() {
